@@ -5,7 +5,9 @@ import { mkdir, mkdtemp } from 'node:fs/promises';
 import { inspectRuntime } from './runtime.js';
 import { createHarness } from './dsh-client.js';
 import { runSmoke } from './smoke.js';
-import { serveStdio } from './mcp-server.js';
+import { loadConfig } from './config.js';
+import { bridgeStdio, daemonControl } from './ipc/connection.js';
+import { runDaemon } from './ipc/daemon.js';
 
 const { positionals, values } = parseArgs({ allowPositionals: true, options: {
   workspace: { type: 'string' }, home: { type: 'string' },
@@ -19,7 +21,16 @@ async function main() {
   const [command] = positionals;
   if (command === 'serve') {
     if (!values.config) throw new Error('Usage: serve --stdio --config PATH');
-    await serveStdio(resolve(values.config));
+    await bridgeStdio(loadConfig(values.config));
+    return;
+  }
+  if (command === 'daemon') {
+    if (!values.config) throw new Error('Usage: daemon [status|stop] --config PATH');
+    const config = loadConfig(values.config);
+    const action = positionals[1];
+    if (action === 'status' || action === 'stop') console.log(JSON.stringify(await daemonControl(config, action), null, 2));
+    else if (action === undefined) await runDaemon(config);
+    else throw new Error(`Unknown daemon action: ${action}`);
     return;
   }
   const runtime = inspectRuntime();

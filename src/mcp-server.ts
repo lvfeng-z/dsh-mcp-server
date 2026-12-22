@@ -1,8 +1,6 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
-import { loadConfig } from './config.js';
 import { TaskManager } from './task/manager.js';
 
 const id = z.string().min(1);
@@ -29,7 +27,7 @@ export function createMcpServer(tasks: TaskManager) {
     async args => result(tasks.status(args.session_id, args.run_id)));
   server.registerTool('dsh_events', { description: 'Read a bounded page of DSH notifications and task events after a cursor. Use next_cursor to read subsequent events.', annotations: readOnly, inputSchema: { session_id: id, run_id: id.optional(), cursor: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(50).optional() } },
     async args => result(tasks.events(args.session_id, args.run_id, args.cursor, args.limit)));
-  server.registerTool('dsh_list', { description: 'List sessions owned by this MCP connection, optionally filtered by workspace or last run state.', annotations: readOnly, inputSchema: { workspace: text.optional(), status: state.optional(), cursor: z.number().int().min(0).optional() } },
+  server.registerTool('dsh_list', { description: 'List durable sessions managed by the local DSH task service, optionally filtered by workspace or last run state.', annotations: readOnly, inputSchema: { workspace: text.optional(), status: state.optional(), cursor: z.number().int().min(0).optional() } },
     async args => result(tasks.list(args.workspace, args.status, args.cursor)));
   server.registerTool('dsh_wait', { description: 'Wait for completion or a pending user interaction, for at most timeout_ms (default 5000). Timeout does not cancel execution.', annotations: readOnly, inputSchema: { run_id: id, timeout_ms: z.number().int().min(0).max(25_000).optional() } },
     async args => result(await tasks.wait(args.run_id, args.timeout_ms)));
@@ -42,17 +40,4 @@ export function createMcpServer(tasks: TaskManager) {
   server.registerTool('dsh_resume', { description: 'Reopen an idle previously closed session through DSH native session recovery, without submitting a new task.', inputSchema: { session_id: id } },
     async args => result(await tasks.resume(args.session_id)));
   return server;
-}
-
-export async function serveStdio(configPath: string) {
-  const tasks = new TaskManager(loadConfig(configPath));
-  const server = createMcpServer(tasks);
-  let shutdown: Promise<void> | undefined;
-  const stop = () => shutdown ??= tasks.shutdown();
-  server.server.onclose = () => { void stop().catch(error => console.error(error)); };
-  process.stdin.once('end', () => { void stop().catch(error => console.error(error)); });
-  const onSignal = () => { void stop().then(() => server.close(), error => { console.error(error); process.exitCode = 1; }); };
-  process.once('SIGINT', onSignal);
-  process.once('SIGTERM', onSignal);
-  await server.connect(new StdioServerTransport());
 }

@@ -3,6 +3,9 @@
   "allowed_workspaces": [
     "."
   ],
+  "max_events_per_session": 10000,
+  "event_retention_days": 30,
+  "idle_runtime_timeout_ms": 300000,
   "profiles": {
     "default": {
       "dsh_profile": "sdk",

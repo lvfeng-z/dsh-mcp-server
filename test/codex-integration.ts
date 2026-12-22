@@ -5,6 +5,8 @@ import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport, getDefaultEnvironment } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { makeFixture } from './mcp-fixture.js';
 
 type RpcResult = Record<string, unknown>;
@@ -14,7 +16,7 @@ if (values.live && (!values.home || !values.provider || !values.model)) throw ne
 const fixture = await makeFixture();
 const codexHome = join(fixture.root, 'codex-home');
 if (values.live) {
-  await writeFile(fixture.configPath, JSON.stringify({ dsh_home: resolve(values.home!), allowed_workspaces: [fixture.workspace], profiles: { default: { provider: values.provider, model: values.model, patches: values.patch?.map(p => resolve(p)) ?? [], permission_mode: 'workspace-write' } } }));
+  await writeFile(fixture.configPath, JSON.stringify({ dsh_home: resolve(values.home!), state_dir: fixture.stateDir, allowed_workspaces: [fixture.workspace], profiles: { default: { provider: values.provider, model: values.model, patches: values.patch?.map(p => resolve(p)) ?? [], permission_mode: 'workspace-write' } } }));
 }
 await mkdir(codexHome, { recursive: true });
 const toml = JSON.stringify;
@@ -28,6 +30,14 @@ await writeFile(join(codexHome, 'config.toml'), [
   `[projects.${toml(fixture.workspace)}]`, 'trust_level = "trusted"',
   '',
 ].join('\n'));
+
+async function independentClient(name: string) {
+  const client = new Client({ name, version: '1.0.0' });
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [resolve('dist/cli.js'), 'serve', '--stdio', '--config', fixture.configPath], env: { ...getDefaultEnvironment(), ...(values.live ? {} : fixture.env) } }));
+  return client;
+}
+const preflight = await independentClient('phase3-daemon-preflight');
+await preflight.close();
 
 const child = spawn(process.env.CODEX_EXE ?? 'codex', ['app-server', '--listen', 'stdio://'], {
   cwd: fixture.workspace, env: { ...process.env, CODEX_HOME: codexHome }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
@@ -114,6 +124,18 @@ try {
   assert.equal(second.result?.trim(), fixture.marker);
   if (!values.live) assert(fixture.restoredHistory);
   await tool('dsh_close', { session_id: first.session_id });
+  const independent = await independentClient('phase3-standalone-client');
+  try {
+    const restored = await independent.callTool({ name: 'dsh_status', arguments: { session_id: first.session_id, run_id: followup.run_id } });
+    assert(!restored.isError);
+    assert.equal((restored.structuredContent as Status).state, 'completed');
+    const resume = await independent.callTool({ name: 'dsh_resume', arguments: { session_id: first.session_id } });
+    assert(!resume.isError, JSON.stringify(resume));
+    assert.equal((resume.structuredContent as Status).session_id, first.session_id);
+    const close = await independent.callTool({ name: 'dsh_close', arguments: { session_id: first.session_id } });
+    assert(!close.isError);
+    console.log('Standalone MCP client resumed the Codex-owned native DSH session');
+  } finally { await independent.close(); }
   console.log(JSON.stringify({ passed: true, model: values.live ? `${values.provider}/${values.model}` : 'local-fixture', codex_thread_id: threadId, dsh_session_id: first.session_id, first_run_id: first.run_id, second_run_id: followup.run_id, fixture_requests: fixture.requests }));
 } finally {
   child.stdin.end();

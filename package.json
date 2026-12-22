@@ -10,7 +10,8 @@
     "doctor": "node dist/cli.js doctor",
     "smoke": "node dist/cli.js smoke",
     "test:mcp": "npm run build && tsc -p tsconfig.test.json && node .test-dist/test/mcp-integration.js",
-    "test:codex": "npm run build && tsc -p tsconfig.test.json && node .test-dist/test/codex-integration.js"
+    "test:codex": "npm run build && tsc -p tsconfig.test.json && node .test-dist/test/codex-integration.js",
+    "test:daemon": "npm run build && tsc -p tsconfig.test.json && node .test-dist/test/daemon-integration.js"
   },
   "engines": {
     "node": ">=26.13.1"

@@ -7,11 +7,11 @@
 - 正常用户环境实测 `node -p "JSON.stringify({version:process.version,execPath:process.execPath})"` 返回当前真实 Node.js 路径，`dsh --version` 返回当前 DSH 版本，可作为启动预检依据。
 - Codex 沙箱中的同一 NVM shim 返回 `No active Node.js version is configured`。需要在正常用户环境中运行 DSH 服务，并验证各 MCP 客户端与该服务的连接权限。
 - DSH SDK 已提供持久化会话、提示词、事件、问答和审批接口。`0.3.0-rc.4` 新增的 `sdk-preset` 支持 Web Agent preset 组合。具体协议见附录 A。
-- 采用 TypeScript、官方 MCP TypeScript SDK（`@modelcontextprotocol/sdk`）和官方 DSH TypeScript SDK（`@deepseek-ai/dsh-sdk-client`）。发布构建后的 JavaScript，由当前默认 Node.js 运行。DSH SDK 客户端包的发布版本及与本机运行时的匹配方式须在阶段一确认。
-- 推荐使用独立常驻任务服务和标准 MCP stdio 接入，支持多客户端、长任务、断开后查询与恢复；按需增加本地 Streamable HTTP 接入。
+- 采用 TypeScript、官方 MCP TypeScript SDK（`@modelcontextprotocol/sdk`）和官方 DSH TypeScript SDK（`@deepseek-ai/dsh-sdk-client`）。官方 DSH SDK `0.3.0-rc.4` 已验证可以匹配本机运行时。
+- 使用独立常驻任务服务和标准 MCP stdio 接入，支持多客户端、长任务、断开后查询与恢复；按需增加本地 Streamable HTTP 接入。
 - 当前默认 Node.js 是唯一可用运行时。NVM 切换前停稳服务，切换后重启并检查当前版本与 SDK 依赖的兼容性，历史会话通过当前 DSH 的原生恢复能力恢复。
 - MVP 仅以当前 DSH `0.3.0-rc.4` 为实现及验收基准，支持其 preset 扩展。升级后按普通依赖更新流程验证 SDK 兼容性。
-- 现阶段只制定方案，还未创建服务、修改 NVM 或变更任何 DSH 配置。
+- 第一至第三阶段均已实现，项目位于独立 Git 仓库 `E:\code\lvfeng\dsh-mcp-server`。当前任务服务实现以 Windows 为验收环境，第四阶段负责实际配置部署与项目协作流程验收。
 
 ## 1. 目标与交付范围
 
@@ -77,11 +77,12 @@ flowchart TB
 
 | 子命令 | 用途 |
 | --- | --- |
-| `node dist/cli.js serve --stdio` | 作为标准 MCP stdio 服务，由任意客户端启动，通过本地 IPC 调用任务服务。 |
-| `node dist/cli.js daemon` | 运行单实例本地任务服务，独立持有 DSH 子进程和任务状态。 |
+| `node dist/cli.js serve --stdio --config <path>` | 作为标准 MCP stdio 接入进程，由任意客户端启动，通过本地 IPC 调用任务服务。 |
+| `node dist/cli.js daemon --config <path>` | 运行单实例本地任务服务，独立持有 DSH 子进程和任务状态。若已有任务服务，防止重复启动。 |
+| `node dist/cli.js daemon status/stop --config <path>` | 查询常驻任务服务状态或请求有界停止。 |
 | `node dist/cli.js doctor --workspace <path>` | 检查当前 Node.js、DSH 安装、SDK 版本、profile、IPC 和协议兼容性，输出脱敏诊断。 |
 
-任务服务在 Windows 正常用户身份下启动，默认采用当前用户访问控制的本地命名管道。首次部署时验证各客户端能否连接该管道；客户端不具备管道访问能力时，可以在用户确认后使用标准 Streamable HTTP 作为本地接入方式，限制为回环地址并启用客户端认证和 Origin 验证。接入许可由宿主及本机策略决定。
+任务服务在 Windows 正常用户身份下启动，通过本地命名管道和每次启动生成的令牌认证连接。默认状态目录是当前用户主目录的 `.dsh-mcp-server/<配置路径摘要>/`，自定义 `state_dir` 需要使用当前用户私有目录。使用稳定命名管道进行 OS 单实例约束，实际 MCP 数据连接使用随机命名管道。首次部署时验证各客户端能否连接该管道；客户端不具备管道访问能力时，可以在用户确认后使用标准 Streamable HTTP 作为本地接入方式，限制为回环地址并启用客户端认证和 Origin 验证。接入许可由宿主及本机策略决定。
 
 运行中的任务归本地任务服务所有。调用方关闭或 MCP stdio 连接断开后，已提交任务继续执行；重新连接可以按 ID 查询结果。任务服务关闭时执行有界的正常退出，并对未完成任务记录中断状态。后续可配置用户登录时自动启动，安装和启动的权限使用正常本机机制。
 
@@ -282,12 +283,12 @@ MCP 服务对 DSH_HOME 中的凭据使用 DSH 自身机制，不序列化或通�
 
 ## 7. 持久化和恢复
 
-DSH 原生 Session 继续管理完整对话、模型历史和附件。MCP 任务服务持久化自身需要的任务元数据、事件索引和审计信息。推荐本地 SQLite，实施时优先评估当前 Node.js 提供的 SQLite API，采用与项目最低 Node.js 版本兼容的方案。
+DSH 原生 Session 继续管理完整对话、模型历史和附件。MCP 任务服务持久化自身需要的任务元数据、事件索引和审计信息。第三阶段采用当前 Node.js 内置 SQLite API，使用 WAL、事务及同步持久化，已验证本机 SQLite `3.54.1`。
 
 | 数据 | 用途 |
 | --- | --- |
 | sessions | 业务 session ID、DSH 原生会话 ID、工作区、执行配置和运行时快照。 |
-| runs | run ID、关联 session ID、任务状态、消息 ID、时间、结束原因及结果。 |
+| runs | run ID、关联 session ID、输入摘要、任务状态、提交状态、消息 ID、时间、结束原因及结果。 |
 | events | 单调事件游标、时间、所属 run/session、事件类型、脱敏后的数据。 |
 | interactions | 问题/审批关联 ID、待处理状态、响应结果、失效或取消原因。 |
 | requests | 可选 request_id、输入摘要、提交状态及相关 run_id，用于重复提交检测。 |
@@ -370,6 +371,25 @@ Codex 最终验收 thread ID 为 `01a29bb5-95ac-7af3-806a-61cfd558c5e4`，DSH se
 - 验证命令：`npm run typecheck`、`npm test`、`npm run build`、`node dist/cli.js daemon`，两个独立 MCP 连接分别提交与查询任务。
 - 通过条件：关闭第一个 MCP 客户端后任务继续，第二个客户端按 ID 查询并在同一会话继续工作；同 request_id 的重试产生一条实施任务；未确认提交不会自动重复执行；中途中止后只关闭目标 DSH 进程树，另一个工作区任务不受影响；服务停稳和重启后能够定位历史任务和恢复会话。
 
+**实施记录（2026-12-22，已通过）**
+
+在独立仓库实现 `src/ipc/connection.ts`、`src/ipc/daemon.ts`、`src/store/task-store.ts`，由 daemon 持有 DSH SDK 运行时及 SQLite，多个 stdio 接入进程共享该服务。`src/task/manager.ts` 将每次任务提交、输入摘要、请求去重、轮次状态和事件记录持久化，并在中断后要求显式恢复可能已提交的任务。业务状态和 DSH 原生历史分别保存。
+
+| 验收项目 | 实际结果 |
+| --- | --- |
+| TypeScript 类型检查、构建、单元测试 | 通过，5 个单元测试包含未确认提交恢复、持久事件保留策略和旧数据库迁移。 |
+| 单实例及本地 IPC 认证 | 第二个 daemon 启动被拒绝，错误令牌连接被拒绝。 |
+| 独立 MCP 客户端接续 | 客户端 A 提交任务并断开，B 从同一 daemon 读取进度、取得实际文件写入结果和事件游标，在原会话追加任务。 |
+| 空闲回收 | DSH 运行时超时关闭，会话仍可恢复。 |
+| 正常重启 | 完成任务的 ID、结果、请求去重记录及历史上下文保持一致，重新启动 DSH 后继续会话。 |
+| 独立取消 | 两个工作区同时运行任务，取消仅停止目标准备中的 DSH，另一工作区正常完成。 |
+| 异常退出及恢复 | 强制终止专用测试 daemon，重启后轮次标记 `interrupted`，旧交互失效，相同请求 ID 返回原轮次；恢复原生会话后继续新任务。 |
+| SQLite 完整性 | `PRAGMA integrity_check` 返回 `ok`，所有测试轮次均具有输入摘要，重启后无遗留待处理交互。 |
+| MCP 与 Codex 回归 | 标准 MCP 客户端和实际 Codex app-server 均完成任务分派、查进度、写入测试文件和续接；独立 MCP 客户端恢复 Codex 创建的会话。 |
+| 官方 SDK 兼容 | `sdk` 和 `sdk-preset` 隔离 smoke 回归均通过。 |
+
+最终常驻服务集成测试业务会话为 `session-000e4396022742308845eca5cc461fcb`，异常中断轮次为 `run-e839e5c56b2841baa16dc56168547c9d`，正常停止时的活动轮次为 `run-4feb470e12204881b6240333750b8668`。测试均使用隔离的本地模型 fixture、真实 Codex/MCP/DSH 进程以及真实 SQLite 文件，测试 daemon 已停止。生产环境的 Codex 配置注册和实际项目配置复用属于第四阶段。
+
 ### 阶段四：配置复用与交付验收
 
 - 目标：形成可安装、可构建的 Node.js 应用，完成真实主控 Agent 和多 DSH 执行配置的验收。
@@ -426,7 +446,7 @@ where.exe dsh
 | `<pkg>/node_modules/@deepseek-ai/dsh-sdk-preset/README.zh.md` | preset、兼容性与启动 overlay 选择。 |
 | `<pkg>/node_modules/@deepseek-ai/dsh-acp/README.zh.md` | ACP 的会话列表、取消、关闭和自动化支持边界。 |
 
-第一阶段的 SDK 依赖安装、真实模型任务及会话恢复已按第 8 节实际验证；后续阶段的 MCP 工具与常驻服务尚待实现。
+第一阶段的 SDK 依赖安装、真实模型任务及会话恢复，以及第二、三阶段的 MCP 工具、常驻服务和 SQLite 持久状态均按第 8 节实际验证。
 
 ### A.2 公开资料
 
@@ -435,5 +455,7 @@ where.exe dsh
 - [MCP Elicitation Specification](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation)
 - [官方 MCP TypeScript SDK](https://github.com/modelcontextprotocol/typescript-sdk)
 - [DeepSeek Harness TypeScript SDK](https://github.com/deepseek-ai/deepseek-harness/tree/master/packages/sdk/client)
+- [Node.js 命名管道与 IPC](https://nodejs.org/api/net.html)
+- [Node.js 内置 SQLite API](https://nodejs.org/api/sqlite.html)
 
 DSH 公开仓库随版本更新，实施时以本机实际发现的运行时和对应版本的协议文件为兼容性基准。

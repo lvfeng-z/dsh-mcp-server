@@ -1,6 +1,6 @@
 # DSH MCP Server
 
-本工程使用 TypeScript、官方 `@deepseek-ai/dsh-sdk-client` 和官方 `@modelcontextprotocol/sdk`。当前完成 DSH SDK 控制层及标准 MCP stdio 服务。第三阶段将增加常驻任务服务和持久状态索引。
+本工程使用 TypeScript、官方 `@deepseek-ai/dsh-sdk-client` 和官方 `@modelcontextprotocol/sdk`。已实现 DSH SDK 控制层、标准 MCP stdio 接入、独立常驻任务服务及 SQLite 持久状态。
 
 ## 运行环境
 
@@ -24,11 +24,14 @@ npm run smoke
 npm run smoke -- --profile sdk-preset
 npm run test:mcp
 npm run test:codex
+npm run test:daemon
 ```
 
 `smoke` 通过本地模拟 Messages API 驱动真实的本机 DSH 运行时，并验证 SDK 握手、任务返回、会话事件、失败握手、未知会话、工作目录和跨进程会话恢复。测试 home 和工作区在 `.smoke/` 中创建并保留，以便诊断。
 
 `test:mcp` 经官方 MCP SDK 客户端调用 11 个工具，验证实际工作区文件写入、状态与事件分页、输入去重、非法工作区、原生会话恢复、用户问题、拒绝审批和取消。`test:codex` 启动本机 Codex app-server，使用其 `mcpServerStatus/list` 和 `mcpServer/tool/call` 接口实际连接同一个 MCP Server，完成分派、查询、文件写入、关闭和续接。默认测试使用隔离的模拟模型与真实 DSH 进程，无需外部模型请求；Codex 测试配置存于临时 CODEX_HOME。
+
+`test:daemon` 使用真实 Windows 命名管道及不同 MCP 客户端测试断线接续、单实例约束、SQLite 持久状态、工作区独立取消、正常停止和强制中断后的恢复。SQLite 单元测试另外覆盖未确认提交去重、过期事件清理及游标。
 
 ## 通用 MCP 服务
 
@@ -39,6 +42,16 @@ npm run test:codex
 ```powershell
 node dist/cli.js serve --stdio --config C:/path/to/config.json
 ```
+
+`serve` 是标准 MCP stdio 接入进程。它连接同一配置对应的本地 daemon；未启动时尝试在当前用户环境中独立启动。关闭某个 MCP 客户端只关闭其连接，daemon 及正在执行的任务继续运行。在受限的客户端环境中建议先从正常用户终端启动 daemon。
+
+```powershell
+node dist/cli.js daemon --config C:/path/to/config.json
+node dist/cli.js daemon status --config C:/path/to/config.json
+node dist/cli.js daemon stop --config C:/path/to/config.json
+```
+
+第一条命令前台启动单实例任务服务，第二、三条可从其他终端执行。默认仅使用 Windows 本地命名管道及每次启动生成的访问令牌，服务状态和令牌文件默认位于用户主目录的 `.dsh-mcp-server/<配置路径摘要>/` 下。可在配置中指定 `state_dir`（相对路径基于配置文件），该目录应位于当前用户私有、受 Windows ACL 保护的位置。多个客户端应使用同一配置和 state_dir。daemon 不监听 TCP 端口。
 
 标准 MCP 客户端配置示例：
 
@@ -67,7 +80,15 @@ node dist/cli.js serve --stdio --config C:/path/to/config.json
 
 `dsh_start` 和 `dsh_send` 返回业务 `session_id` 与 `run_id`，调用方可并行查询进度。`dsh_wait` 默认最多等待 5 秒，可重复调用；`awaiting_user` 表示需通过 `dsh_respond` 提交交互响应。任务的 `completed` 表示 DSH 完成执行，调用方根据实际任务验收条件继续审查。
 
-第二阶段服务的任务索引属于当前 MCP 连接，关闭 DSH 子进程后可以在同一 MCP 连接恢复原生会话。整个 MCP 服务退出时会关闭其管理的 DSH 子进程，跨 MCP 客户端重连及服务重启后的业务索引恢复属于第三阶段。当前对重叠工作区的活动任务串行控制。
+### 断线重连与重启恢复
+
+独立 MCP 客户端连接同一 daemon 后，都可调用 `dsh_list`、`dsh_status` 及 `dsh_events` 定位该服务管理的历史任务，并用原 `session_id` 发送后续任务。同一 `request_id` 和相同输入始终返回原轮次，输入不同时报告冲突。SQLite 将任务标识、输入摘要和初始状态在单笔事务中保存，之后才向 DSH 发送输入。
+
+daemon 重启后，已完成任务保持原结果和事件。未完成轮次标记 `interrupted`，保留 `submission_state`（`not_submitted`、`unconfirmed`、`admitted`）及可取得的 SDK 消息 ID。旧的待处理问答、审批不再可回答。对于可能已经执行的轮次，使用 `dsh_resume` 恢复 DSH 原生会话，审查状态、文件和事件后，再通过 `dsh_send` 明确提交下一步。原轮次不会自动重放。
+
+当前对相互重叠的工作区活动任务串行控制，其他工作区独立运行。显式取消只关闭目标会话的 DSH 运行时。`idle_runtime_timeout_ms` 默认 300000，空闲五分钟后释放运行时，保留业务会话及原生历史；设为 0 则关闭此机制。若退出状态未能确认，服务会阻止该会话继续使用，重启后的原生恢复由 DSH 自身会话占用检查确认。
+
+`max_events_per_session` 默认 10000，`event_retention_days` 默认 30，控制 SQLite 中的 MCP 事件保存窗口。`dsh_events` 会返回 `history_truncated` 和 `pruned_through`；游标仍保持单调递增。任务索引、请求去重记录、原生 DSH 会话继续保留，事件清理不会删除 DSH 会话。
 
 ### 可选真实模型验证
 
