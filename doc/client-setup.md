@@ -1,0 +1,55 @@
+# Codex 正式 MCP 接入
+
+## 本机配置
+
+| 项目 | 当前设置 |
+| --- | --- |
+| 工程目录 | `E:\code\lvfeng\dsh-mcp-server` |
+| Node.js 入口 | `D:\ProgramFile\nvm\.nodejs\node.exe` |
+| MCP 注册名称 | `dsh` |
+| 服务配置 | `C:\Users\Adminstrator\.dsh-mcp-server\config.json` |
+| 模型配置 overlay | `C:\Users\Adminstrator\.dsh-mcp-server\model.patch.yml` |
+| DSH_HOME | `C:\Users\Adminstrator\.dsh` |
+| 授权工作区 | `E:\code\lvfeng` 下的项目 |
+| 本地持久状态 | `C:\Users\Adminstrator\.dsh-mcp-server\state\tasks.sqlite` |
+
+正式用户配置存放在用户主目录，凭据由 DSH 原有凭据机制管理。`model.patch.yml` 仅复用 Web profile 中当前默认模型路由及凭据引用，未复制 API key。项目自定义 MCP 和 hooks 应根据实际项目的执行需要单独配置并验证。
+
+| 执行配置 | DSH profile | provider / model | 权限 |
+| --- | --- | --- | --- |
+| `default` | `sdk` | `zhipu-glm / glm-5.3-flash` | workspace-write |
+| `coding` | `sdk-preset`（随附 standard preset） | `zhipu-glm / glm-5.3-flash` | workspace-write |
+
+两个配置均使用当前默认 Node.js 对应的 DSH。按用户本机习惯更新 DSH 和 SDK 依赖时停稳 daemon 后再重启。
+
+## 注册和检查
+
+正式注册已通过 `codex mcp add` 完成。以下命令可用于复核或在需要重新注册时执行。
+
+```powershell
+codex mcp get dsh
+codex mcp add dsh -- 'D:\ProgramFile\nvm\.nodejs\node.exe' 'E:\code\lvfeng\dsh-mcp-server\dist\cli.js' serve --stdio --config 'C:\Users\Adminstrator\.dsh-mcp-server\config.json'
+```
+
+常驻服务管理命令（无需发起模型调用）：
+
+```powershell
+Set-Location E:\code\lvfeng\dsh-mcp-server
+node dist/cli.js daemon status --config 'C:\Users\Adminstrator\.dsh-mcp-server\config.json'
+node dist/cli.js daemon stop --config 'C:\Users\Adminstrator\.dsh-mcp-server\config.json'
+node dist/cli.js daemon --config 'C:\Users\Adminstrator\.dsh-mcp-server\config.json'
+```
+
+新建 Codex 会话后可发现 `mcp__dsh__*` 工具。不同 MCP 客户端指向相同配置文件，即可共用此 daemon 的会话与任务索引。
+
+## 当前验收状态
+
+在已注册的全局 Codex 配置上执行以下不调用模型的探针：
+
+```powershell
+node scripts/verify-codex-config.mjs 'E:\code\lvfeng\dsh-mcp-server'
+```
+
+本机已通过正式注册、daemon 启动、实际 Codex app-server 发现 11 个工具、`dsh_runtime_info` 检查两个执行配置、`dsh_list` 查询及 DSH profile 组合配置检查。
+
+按照用户确认，第四阶段的真实模型调用暂时暂停。待恢复验收时，使用隔离项目，由 Codex 委派 DSH 实施，查询状态和事件，审查实际文件及测试结果，再向同一 DSH 会话发送修订意见，最后独立验证结果。真实模型的协作验收尚未执行。

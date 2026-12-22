@@ -68,6 +68,8 @@ node dist/cli.js daemon stop --config C:/path/to/config.json
 
 适配本机 Codex 时也可使用 NVM 稳定 shim 作为 `command`，确保使用用户的默认 Node.js。Codex CLI 的注册命令为 `codex mcp add dsh -- node C:/path/to/dsh-mcp-server/dist/cli.js serve --stdio --config C:/path/to/config.json`。
 
+本机正式注册已经完成，实际配置位置、允许的工作区、执行 profile 以及不调用模型的复核命令见 [Codex 正式 MCP 接入](doc/client-setup.md)。
+
 | 工具 | 用途 |
 | --- | --- |
 | `dsh_runtime_info` | 获取当前 Node.js、DSH、SDK 版本及可选执行配置。 |

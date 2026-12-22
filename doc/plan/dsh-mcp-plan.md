@@ -398,6 +398,15 @@ Codex 最终验收 thread ID 为 `01a29bb5-95ac-7af3-806a-61cfd558c5e4`，DSH se
 - 验证命令：`npm ci`、`npm run typecheck`、`npm test`、`npm run build`、`node dist/cli.js doctor --workspace <用户测试项目>`；通过 Codex 与另一个独立 MCP 客户端执行完整协作流程。
 - 通过条件：两个不同 MCP 客户端无需服务端专属协议适配即可调用；正常启动和停止服务可复用当前默认 Node.js 与 DSH；DSH `0.3.0-rc.4` 至少验证两个可用 Agent preset 或两套不同的模型/执行配置；项目技能、必要 MCP、hooks 与执行权限按明确配置工作；依据已确认的实际需求完成方案分派、实现、审查、修订、验收。
 
+**实施记录（2026-12-22，正式配置已完成，真实模型协作验收暂停）**
+
+- 第三阶段已提交至 Git，提交 `68bc88f`。
+- 用户确认正式服务允许 `E:\code\lvfeng` 下的项目，生产配置存于 `C:\Users\Adminstrator\.dsh-mcp-server\config.json`，采用原有 DSH_HOME 及 `zhipu-glm / glm-5.3-flash` 路由的独立 overlay，仅复用凭据引用。
+- Codex 全局已注册 `dsh`，使用实际 NVM 稳定 shim 及新仓库的 `dist/cli.js`。正式 daemon 已正常启动。
+- 实际 Codex app-server 无模型探针通过，发现全部 11 个工具，成功调用 `dsh_runtime_info` 和 `dsh_list`。`default` 与 `coding` 分别使用 `sdk`、`sdk-preset`，DSH `--dump-config` 已检查两个组合中 GLM 路由有效，后者启用 preset registry。
+- 用户确认真实模型调用暂停。本次没有提交模型任务、创建 DSH 实施会话或修改测试项目文件。实际 Codex 方案分派、真实 GLM 实施、审查、修订及项目 hooks/MCP 行为验收待用户恢复该项工作后执行。
+- 详细配置及复核命令见 [Codex 正式 MCP 接入](../client-setup.md)。
+
 可选后续增强包括本地 Streamable HTTP 接入、经验证的 ACP 会话浏览/接管、完整多模态输入和额外操作系统支持。这些增强由实际使用需求决定。
 
 ## 9. 需要确认的关键取舍
