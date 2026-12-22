@@ -1,0 +1,16 @@
+{
+  "dsh_home": "C:/Users/Adminstrator/.dsh",
+  "allowed_workspaces": [
+    "."
+  ],
+  "profiles": {
+    "default": {
+      "dsh_profile": "sdk",
+      "provider": "deepseek-official",
+      "model": "deepseek-v4-flash",
+      "permission_mode": "workspace-write",
+      "patches": []
+    }
+  },
+  "interaction_timeout_ms": 300000
+}
