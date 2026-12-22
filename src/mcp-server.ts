@@ -16,7 +16,7 @@ function result(value: Record<string, unknown>): CallToolResult {
 }
 
 export function createMcpServer(tasks: TaskManager) {
-  const server = new McpServer({ name: 'dsh-mcp', version: '0.1.0' });
+  const server = new McpServer({ name: 'dsh-mcp-server', version: '0.1.0' });
   const readOnly = { readOnlyHint: true };
 
   server.registerTool('dsh_runtime_info', { description: 'Get the active DSH runtime and configured execution profiles.', annotations: readOnly, inputSchema: { workspace: text.optional(), execution_profile: id.optional() } },

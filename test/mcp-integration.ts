@@ -7,7 +7,7 @@ import { makeFixture } from './mcp-fixture.js';
 
 type Status = { session_id: string; run_id: string; state: string; result?: string; error?: string; interactions: { interaction_id: string; kind: string }[]; runtime_open: boolean };
 const fixture = await makeFixture();
-const client = new Client({ name: 'dsh-mcp-integration', version: '1.0.0' });
+const client = new Client({ name: 'dsh-mcp-server-integration', version: '1.0.0' });
 try {
   await client.connect(new StdioClientTransport({ command: process.execPath, args: [resolve('dist/cli.js'), 'serve', '--stdio', '--config', fixture.configPath], env: { ...getDefaultEnvironment(), ...fixture.env } }));
   async function call<T>(name: string, args: Record<string, unknown> = {}) {

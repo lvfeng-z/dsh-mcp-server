@@ -72,7 +72,7 @@ function rpc(method: string, params: Record<string, unknown> = {}): Promise<RpcR
 }
 
 try {
-  await rpc('initialize', { clientInfo: { name: 'dsh-mcp-test', version: '1.0.0' }, capabilities: { experimentalApi: true } });
+  await rpc('initialize', { clientInfo: { name: 'dsh-mcp-server-test', version: '1.0.0' }, capabilities: { experimentalApi: true } });
   child.stdin.write(JSON.stringify({ method: 'initialized' }) + '\n');
   const start = await rpc('thread/start', { cwd: fixture.workspace, ephemeral: true, approvalPolicy: 'on-request', sandbox: 'workspace-write' });
   const threadId = (start.thread as { id: string }).id;

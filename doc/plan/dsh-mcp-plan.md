@@ -176,7 +176,7 @@ flowchart TB
   "mcpServers": {
     "dsh": {
       "command": "node",
-      "args": ["C:\\Tools\\dsh-mcp\\dist\\cli.js", "serve", "--stdio", "--config", "C:\\Tools\\dsh-mcp\\config.json"]
+      "args": ["C:\\Tools\\dsh-mcp-server\\dist\\cli.js", "serve", "--stdio", "--config", "C:\\Tools\\dsh-mcp-server\\config.json"]
     }
   }
 }
@@ -300,10 +300,10 @@ DSH 原生 Session 继续管理完整对话、模型历史和附件。MCP 任务
 
 ## 8. 计划实施阶段和验收标准
 
-创建独立 TypeScript 工程 `dsh-mcp/`，通过 npm 和锁文件管理官方 SDK 的版本，编译后发布普通 JavaScript。以下文件为实施规划，具体路径可结合创建时的工程规范调整。
+创建独立 TypeScript 工程 `dsh-mcp-server/`，通过 npm 和锁文件管理官方 SDK 的版本，编译后发布普通 JavaScript。以下文件为实施规划，具体路径可结合创建时的工程规范调整。
 
 ```text
-dsh-mcp/
+dsh-mcp-server/
   src/cli.ts
   src/runtime.ts
   src/dsh-client.ts
@@ -329,7 +329,7 @@ dsh-mcp/
 
 **实施记录（2026-12-22，已通过）**
 
-工程已建立在 [dsh-mcp](../../README.md)，依赖锁定官方 DSH SDK `0.3.0-rc.4`、MCP SDK `1.32.3`。本机默认 Node.js `v26.13.1`，通过 SDK 的 `dshBin` 参数显式使用全局 DSH 入口 `D:\ProgramFile\nvm\installs\v26.13.1\node_modules\@deepseek-ai\dsh\lib\bin.js`。官方 npm 注册源连接失败后，使用 npm 镜像安装同名同版 SDK，并生成锁文件。
+工程已建立在 [dsh-mcp-server](../../README.md)，依赖锁定官方 DSH SDK `0.3.0-rc.4`、MCP SDK `1.32.3`。本机默认 Node.js `v26.13.1`，通过 SDK 的 `dshBin` 参数显式使用全局 DSH 入口 `D:\ProgramFile\nvm\installs\v26.13.1\node_modules\@deepseek-ai\dsh\lib\bin.js`。官方 npm 注册源连接失败后，使用 npm 镜像安装同名同版 SDK，并生成锁文件。
 
 | 验证项目 | 实际结果 |
 | --- | --- |
@@ -352,7 +352,7 @@ dsh-mcp/
 
 **实施记录（2026-12-22，已通过）**
 
-已实现基于官方 MCP SDK 的 stdio 服务、11 个工具及当前连接内的异步任务与会话管理。入口为 `node dist/cli.js serve --stdio --config <配置路径>`，实现位于 `dsh-mcp/src/mcp-server.ts`、`dsh-mcp/src/task/manager.ts` 及 `dsh-mcp/src/config.ts`。第二阶段的任务和索引由当前 MCP 服务进程持有，服务跨客户端接续与持久业务索引仍依照第三阶段实现。
+已实现基于官方 MCP SDK 的 stdio 服务、11 个工具及当前连接内的异步任务与会话管理。入口为 `node dist/cli.js serve --stdio --config <配置路径>`，实现位于 `dsh-mcp-server/src/mcp-server.ts`、`dsh-mcp-server/src/task/manager.ts` 及 `dsh-mcp-server/src/config.ts`。第二阶段的任务和索引由当前 MCP 服务进程持有，服务跨客户端接续与持久业务索引仍依照第三阶段实现。
 
 | 验证 | 实际结果 |
 | --- | --- |
