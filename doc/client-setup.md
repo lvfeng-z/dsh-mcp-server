@@ -54,6 +54,6 @@ node scripts/verify-codex-config.mjs 'E:\code\lvfeng\dsh-mcp-server'
 
 本机已通过正式注册、daemon 启动、实际 Codex app-server 发现 11 个工具、`dsh_runtime_info` 检查两个执行配置、`dsh_list` 查询及 DSH profile 组合配置检查。
 
-Web 工作区同步插件已经加入正式 Web profile，并在原运行中的 Web 主机完成热加载。`npm run test:workspace` 在独立 DSH_HOME 中验证实际 Web 工作区控制器、运行中会话列表新增事件、离线请求恢复和工作区复用，全程使用本地模拟模型。
+Web 工作区同步插件已经加入正式 Web profile，并在原运行中的 Web 主机完成热加载。`npm run test:workspace` 在独立 DSH_HOME 中验证实际 Web 工作区控制器、任务完整结束后的会话列表新增事件、离线请求恢复和工作区复用，全程使用本地模拟模型。
 
 2026-12-23 恢复真实模型协作核验。在 LibrarySquirrel 开发环境仓的独立合成夹具上，Codex 通过 MCP 发起 coding 会话，验证项目技能加载、默认及指定模型子代理、workflow 模型路由、SQLite 只读查询、原生问答转发、连续两阶段文件实施、状态与事件查询、会话关闭和恢复、向原会话发送修订意见，并核查实际文件。真实业务方案的完整实施与验收仍需实际任务验证。

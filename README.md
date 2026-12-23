@@ -99,7 +99,7 @@ node dist/cli.js daemon stop --config C:/path/to/config.json
           - 'E:/code/lvfeng'
 ```
 
-MCP 在 SDK 建立会话并确认原生工作目录后，将归属请求持久化到 `DSH_HOME/mcp-workspace-sync`。Web 插件校验原生会话头与授权目录，通过 DSH 的工作区注册表复用真实路径完全匹配的工作区（保留名称与 ID），或创建该目录对应的工作区，并挂接原生会话 ID。在原生会话有消息后，插件向 Web 客户端发布会话列表新增事件。Web 在线时自动处理；离线时请求保留，待下次 Web 启动处理。一个 DSH_HOME 应由一个 Web 主机负责工作区管理。首次续接历史 MCP 会话时也会生成归属请求。
+MCP 在 SDK 建立会话、确认原生工作目录且完整任务轮次结束后，将归属请求持久化到 `DSH_HOME/mcp-workspace-sync`。运行中（包括根会话已空闲而子代理仍在运行）通过 MCP 查询状态；Web 读取独立 SDK 进程的活动历史时可能将未结束的轮次显示为中断。Web 插件校验原生会话头与授权目录，通过 DSH 的工作区注册表复用真实路径完全匹配的工作区（保留名称与 ID），或创建该目录对应的工作区，并挂接原生会话 ID。在原生会话有消息后，插件向 Web 客户端发布会话列表新增事件。Web 在线时自动处理；离线时请求保留，待下次 Web 启动处理。一个 DSH_HOME 应由一个 Web 主机负责工作区管理。已挂接的历史会话保持工作区成员关系，续接实施期间仍以 MCP 状态为准。中断状态不确定的会话在成功恢复后可重新提交归属请求。
 
 `dsh_status`、`dsh_wait` 和 `dsh_list` 返回 `web_workspace`：`not_queued` 表示还未提交归属请求，`pending` 表示等待 Web 处理，`attached` 表示 Web 已确认归属并提供工作区 ID、路径和标题，`rejected` 表示校验拒绝，`unavailable` 表示读取状态失败。归属确认记录的是首次成功关联；用户在 Web 中删除或调整工作区后，历史确认不会自动重写其操作。
 

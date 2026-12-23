@@ -47,6 +47,7 @@ export class TaskManager {
     for (const session of this.sessions.values()) {
       const last = session.runs.at(-1);
       session.recoveryRequired = last?.state === 'interrupted' && last.submission_state !== 'not_submitted';
+      this.enqueueSettledAttachment(session);
     }
     for (const request of store.loadRequests()) this.requests.set(request.request_id, { signature: request.signature, run: this.runs.get(request.run_id)! });
   }
@@ -105,7 +106,22 @@ export class TaskManager {
     this.store.record(run, { type, data });
   }
 
-  private change(run: Run, state: RunState) { run.state = state; this.record(run, 'run.state', { state, submission_state: run.submission_state }); }
+  private change(run: Run, state: RunState) {
+    run.state = state;
+    this.record(run, 'run.state', { state, submission_state: run.submission_state });
+    if (terminal.has(state)) this.enqueueSettledAttachment(run.session);
+  }
+
+  /** Web reads another process's active turn as interrupted; publish only settled history. */
+  private enqueueSettledAttachment(session: Session) {
+    if (!session.established || this.active(session) || session.recoveryRequired || session.cleanupUncertain) return;
+    try {
+      enqueueAttachment(queueDirectory(this.config.dsh_home), { session_id: session.id, workspace: session.workspace });
+    } catch (error) {
+      // Workspace association is ancillary. A later resume or daemon restart can retry it.
+      console.error(`Could not queue Web workspace attachment for ${session.id}:`, error);
+    }
+  }
 
   private snapshot(run: Run) {
     return { session_id: run.session.id, run_id: run.id, state: run.state, workspace: run.session.workspace, execution_profile: run.session.profileName,
@@ -240,7 +256,6 @@ export class TaskManager {
       if (!session.established) { this.store.established(session.id); session.established = true; }
       const actual = directory(await harness.session(session.id).getWorkingDirectory());
       if (actual !== session.workspace) throw new Error(`DSH workspace mismatch: ${actual}`);
-      enqueueAttachment(queueDirectory(this.config.dsh_home), { session_id: session.id, workspace: actual });
       return harness;
     } catch (error) {
       await this.closeHarness(session);
@@ -399,7 +414,12 @@ export class TaskManager {
     session.transitioning = true;
     const transition = this.open(session, true);
     session.transition = transition;
-    try { await transition; session.recoveryRequired = false; return this.status(sessionId); }
+    try {
+      await transition;
+      session.recoveryRequired = false;
+      this.enqueueSettledAttachment(session);
+      return this.status(sessionId);
+    }
     finally { session.transitioning = false; session.transition = undefined; this.scheduleIdleClose(session); }
   }
 

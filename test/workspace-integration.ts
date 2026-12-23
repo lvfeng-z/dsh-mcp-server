@@ -90,14 +90,32 @@ try {
   await client.connect(new StdioClientTransport({ command: process.execPath, args: [resolve('dist/cli.js'), 'serve', '--stdio', '--config', fixture.configPath], env: { ...getDefaultEnvironment(), ...fixture.env } }));
   const first = await call<Status>('dsh_start', { workspace: fixture.workspace, task: `PHASE3_WRITE_HOLD ${fixture.marker}` });
   await until(async () => fixture.pendingHold || undefined, 'model fixture holding the first task');
-  assert.equal((await attached(first, fixture.workspace)).workspaceId, existing.workspaceId);
-  await announced(first);
-  assert.equal((await call<Status>('dsh_status', { session_id: first.session_id })).state, 'running');
+  const running = await call<Status>('dsh_status', { session_id: first.session_id });
+  assert.equal(running.state, 'running');
+  assert.equal(running.web_workspace.status, 'not_queued');
+  assert(!(await projection()).some(item => item.sessionIds.includes(first.session_id)));
   fixture.releaseHold();
   await completed(first);
   assert.equal(await readFile(fixture.file, 'utf8'), fixture.marker);
   assert.equal((await attached(first, fixture.workspace)).workspaceId, existing.workspaceId);
-  console.log('Live Web: existing workspace reused; native session appears in Web controller projection while running.');
+  await announced(first);
+  console.log('Live Web: existing workspace reused only after the MCP task completes.');
+
+  const delegated = await call<Status>('dsh_start', { workspace: fixture.workspace, execution_profile: 'coding', task: 'PHASE4_DELEGATE' });
+  await until(async () => fixture.pendingChild || undefined, 'asynchronous child held by fixture');
+  await until(async () => {
+    const page = await call<{ events: { type: string; data: { sessionId?: string; status?: string } }[] }>('dsh_events', { session_id: delegated.session_id, limit: 50 });
+    return page.events.some(event => event.type === 'session.status' && event.data.sessionId === delegated.session_id && event.data.status === 'idle') || undefined;
+  }, 'root idle while child remains active');
+  const withChild = await call<Status>('dsh_status', { session_id: delegated.session_id });
+  assert.equal(withChild.state, 'running');
+  assert.equal(withChild.web_workspace.status, 'not_queued');
+  assert(!(await projection()).some(item => item.sessionIds.includes(delegated.session_id)));
+  fixture.releaseChild();
+  await completed(delegated);
+  assert.equal((await attached(delegated, fixture.workspace)).workspaceId, existing.workspaceId);
+  await announced(delegated);
+  console.log('Asynchronous child: root idle does not publish the session before the entire tree completes.');
   await stopWeb();
   fixture.releaseOther();
   const second = await call<Status>('dsh_start', { workspace: fixture.otherWorkspace, task: 'PHASE3_OTHER_HOLD' });
