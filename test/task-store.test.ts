@@ -11,7 +11,7 @@ import type { ServiceConfig } from '../src/config.js';
 
 function setup() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-mcp-store-')));
-  const config: ServiceConfig = { config_path: join(root, 'config.json'), state_dir: root, dsh_home: join(root, 'home'), allowed_workspaces: [root], profiles: { default: { dsh_profile: 'sdk', provider: 'deepseek-official', model: 'deepseek-v4-flash', permission_mode: 'workspace-write', patches: [] } }, max_events_per_session: 20, event_retention_days: 30, interaction_timeout_ms: 1000, idle_runtime_timeout_ms: 0 };
+  const config: ServiceConfig = { config_path: join(root, 'config.json'), state_dir: root, dsh_home: join(root, 'home'), mode: 'spawn', allowed_workspaces: [root], profiles: { default: { dsh_profile: 'sdk', provider: 'deepseek-official', model: 'deepseek-v4-flash', permission_mode: 'workspace-write', patches: [] } }, attach_profiles: {}, max_events_per_session: 20, event_retention_days: 30, interaction_timeout_ms: 1000, idle_runtime_timeout_ms: 0 };
   const session: SessionRecord = { id: 'session-test', workspace: root, profileName: 'default', profile: config.profiles.default, established: true };
   const timestamp = new Date().toISOString();
   const run: RunRecord = { id: 'run-test', session_id: session.id, state: 'queued', submission_state: 'not_submitted', input_digest: createHash('sha256').update('test input').digest('hex'), started_at: timestamp, updated_at: timestamp, node_version: 'v26.13.1', dsh_version: '0.3.0-rc.4' };

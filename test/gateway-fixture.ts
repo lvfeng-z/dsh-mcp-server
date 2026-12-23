@@ -37,6 +37,40 @@ export interface FixtureOptions {
   readonly launchToken: string;
   readonly catalog?: ModelCatalog;
   readonly namespaces?: readonly FixtureNamespace[];
+  /** Track session state machines with scripted turns (attach integration). */
+  readonly lifecycle?: boolean;
+}
+
+/** Script for the next `session/prompt` accepted in lifecycle mode. */
+export interface FixtureTurnScript {
+  /** Pause mid-turn with a pending question until `answerQuestion`. */
+  readonly question?: boolean;
+  /** `turn/end` reason.kind emitted at the end of the turn. */
+  readonly reasonKind?: 'completed' | 'aborted' | 'error' | 'blocked' | 'max-tokens' | 'interrupted';
+  /** Text of the final `assistant/message` record. */
+  readonly finalText?: string;
+  /** Delay before the queued turn starts (default 250ms). */
+  readonly startDelayMs?: number;
+  /** Delay between turn milestones (default 100ms). */
+  readonly paceMs?: number;
+}
+
+interface FixtureLifecycleSession {
+  id: string;
+  workspaceId?: string;
+  cwd?: string;
+  title?: string;
+  permissionPreset?: string;
+  cursor: number;
+  running: boolean;
+  queue: { id: string; placement: string; content: unknown[] }[];
+  pendingInput: string[];
+  events: { seq: number; type: string; data: unknown }[];
+  modelSelection?: { provider: string; model: string; reasoningEffort?: string };
+  changeCounter: number;
+  promptIds: Set<string>;
+  answer?: PromiseWithResolvers<void>;
+  abortedByCancel: boolean;
 }
 
 interface EnvelopeFailure {
@@ -50,6 +84,11 @@ function failure(code: string, message: string, details: Record<string, unknown>
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Narrow one dispatch result to an envelope success with an object value. */
+function isSuccessValue(result: unknown): result is { ok: true; value: Record<string, unknown> } {
+  return isPlainObject(result) && result.ok === true && isPlainObject(result.value);
 }
 
 export class GatewayFixture {
@@ -74,14 +113,21 @@ export class GatewayFixture {
   /** Selection `session/selectModel` last saved as the Web default. */
   defaultSelection: Record<string, unknown> | undefined;
 
+  readonly lifecycle: boolean;
+  /** Sessions registered via `session/create` in lifecycle mode. */
+  readonly lifecycleSessions = new Map<string, FixtureLifecycleSession>();
+  private readonly turnScripts: FixtureTurnScript[] = [];
+
   private readonly namespaces: FixtureNamespace[];
-  private readonly catalog: ModelCatalog;
+  private catalog: ModelCatalog;
   private readonly launchToken: string;
   private readonly server: Server;
+  private readonly sockets = new Set<import('node:net').Socket>();
   private cookie = `dsh_session_test=fixture-signature`;
   private sessionCounter = 0;
 
   constructor(options: FixtureOptions) {
+    this.lifecycle = options.lifecycle === true;
     this.launchToken = options.launchToken;
     this.catalog = options.catalog ?? {
       default: { provider: 'zhipu-glm', model: 'glm-5.4' },
@@ -97,6 +143,10 @@ export class GatewayFixture {
         response.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' });
         response.end(String(error));
       });
+    });
+    this.server.on('connection', socket => {
+      this.sockets.add(socket);
+      socket.once('close', () => this.sockets.delete(socket));
     });
   }
 
@@ -122,7 +172,13 @@ export class GatewayFixture {
   }
 
   close(): Promise<void> {
-    return new Promise<void>(resolve => this.server.close(() => resolve()));
+    return new Promise<void>(resolve => {
+      // Destroy pooled keep-alive sockets so close() never waits out the
+      // server's keepAliveTimeout and the test process can exit promptly.
+      for (const socket of this.sockets) socket.destroy();
+      this.sockets.clear();
+      this.server.close(() => resolve());
+    });
   }
 
   namespace(ns: string): FixtureNamespace | undefined {
@@ -143,6 +199,254 @@ export class GatewayFixture {
         value: structuredClone(namespace.value),
         autoGenerate: true,
       })),
+    };
+  }
+
+  /** Queue the script applied to the next accepted prompt (lifecycle mode). */
+  scriptTurn(script: FixtureTurnScript): void {
+    this.turnScripts.push(script);
+  }
+
+  lifecycleSession(sessionId: string): FixtureLifecycleSession | undefined {
+    return this.lifecycleSessions.get(sessionId);
+  }
+
+  /** Answer the pending question of a lifecycle session (simulates the GUI user). */
+  answerQuestion(sessionId: string): boolean {
+    const session = this.lifecycleSessions.get(sessionId);
+    if (session === undefined || session.answer === undefined) return false;
+    session.pendingInput = [];
+    this.emit(session, 'user/answer', { answers: [{ id: 'color', selected: ['blue'] }] });
+    session.changeCounter += 1;
+    const answer = session.answer;
+    session.answer = undefined;
+    answer.resolve();
+    return true;
+  }
+
+  private emit(session: FixtureLifecycleSession, type: string, data: unknown): void {
+    session.cursor += 1;
+    session.events.push({ seq: session.cursor, type, data });
+  }
+
+  /** Keep `models/catalog.default` in sync with the default-model settings entry (声明13). */
+  private syncCatalogDefault(): void {
+    const entry = this.namespace('agentDefaultModel');
+    if (entry === undefined) return;
+    const value = entry.value as Record<string, unknown>;
+    if (typeof value.provider === 'string' && typeof value.model === 'string') {
+      this.catalog = {
+        ...this.catalog,
+        default: {
+          provider: value.provider,
+          model: value.model,
+          ...(typeof value.reasoningEffort === 'string' ? { reasoningEffort: value.reasoningEffort } : {}),
+        },
+      };
+    }
+  }
+
+  private lifecycleState(session: FixtureLifecycleSession): Record<string, unknown> {
+    return {
+      cursor: session.cursor,
+      active: true,
+      running: session.running,
+      queue: structuredClone(session.queue),
+      pendingInput: [...session.pendingInput],
+      ...(session.modelSelection !== undefined ? { modelSelection: { ...session.modelSelection } } : {}),
+    };
+  }
+
+  private recordsAfter(session: FixtureLifecycleSession, afterSeq: number): { seq: number; type: string; data: unknown }[] {
+    return session.events.filter(record => record.seq > afterSeq).map(record => ({ ...record }));
+  }
+
+  private lifecycleSessionOf(args: Record<string, unknown>): FixtureLifecycleSession | undefined {
+    const request = this.requestOf(args);
+    const sessionId = typeof request?.sessionId === 'string' ? request.sessionId : undefined;
+    return sessionId === undefined ? undefined : this.lifecycleSessions.get(sessionId);
+  }
+
+  private dispatchLifecycle(endpoint: string, args: Record<string, unknown>): unknown {
+    switch (endpoint) {
+      case 'session/create': {
+        const result = this.sessionCreate(args);
+        if (!isSuccessValue(result)) return result;
+        const request = this.requestOf(args);
+        const sessionId = String(result.value.sessionId);
+        this.lifecycleSessions.set(sessionId, {
+          id: sessionId,
+          workspaceId: typeof request?.workspaceId === 'string' ? request.workspaceId : undefined,
+          cwd: typeof request?.cwd === 'string' ? request.cwd : undefined,
+          cursor: 0, running: false, queue: [], pendingInput: [], events: [], changeCounter: 0,
+          promptIds: new Set(), abortedByCancel: false,
+        });
+        return result;
+      }
+      case 'session/selectModel': {
+        const result = this.sessionSelectModel(args);
+        if (!isSuccessValue(result)) return result;
+        const session = this.lifecycleSessionOf(args);
+        if (session !== undefined && isPlainObject(result.value.selected)) {
+          session.modelSelection = {
+            provider: String(result.value.selected.provider),
+            model: String(result.value.selected.model),
+            ...(typeof result.value.selected.reasoningEffort === 'string' ? { reasoningEffort: result.value.selected.reasoningEffort } : {}),
+          };
+        }
+        return result;
+      }
+      case 'session/prompt': {
+        const request = this.requestOf(args);
+        if (request === undefined || typeof request.sessionId !== 'string' || typeof request.requestId !== 'string') {
+          return this.sessionPrompt(args);
+        }
+        if (this.heldSessions.has(request.sessionId)) {
+          return failure('session/writer-held', 'another writer holds the session', { sessionId: request.sessionId });
+        }
+        const session = this.lifecycleSessions.get(request.sessionId);
+        if (session === undefined) return this.sessionPrompt(args);
+        if (session.promptIds.has(request.requestId)) return { ok: true, value: { accepted: true } };
+        session.promptIds.add(request.requestId);
+        session.abortedByCancel = false; // a fresh prompt starts a fresh turn
+        session.queue.push({ id: request.requestId, placement: 'queued', content: Array.isArray(request.content) ? [...request.content] : [] });
+        session.changeCounter += 1;
+        this.runTurn(session, this.turnScripts.shift() ?? {});
+        return { ok: true, value: { accepted: true } };
+      }
+      case 'session/state': {
+        const session = this.lifecycleSessionOf(args);
+        if (session === undefined) return undefined;
+        if (this.heldSessions.has(session.id)) {
+          return { ok: true, value: { cursor: session.cursor, active: true, running: false, queue: [], pendingInput: [] } };
+        }
+        return { ok: true, value: this.lifecycleState(session) };
+      }
+      case 'session/wait': return this.sessionWaitLifecycle(args);
+      case 'session/events': return this.sessionEventsLifecycle(args);
+      case 'session/cancel': {
+        const request = this.requestOf(args);
+        const sessionId = typeof request?.sessionId === 'string' ? request.sessionId : '';
+        const session = this.lifecycleSessions.get(sessionId);
+        if (session === undefined) return undefined;
+        if (this.heldSessions.has(sessionId)) {
+          return failure('session/writer-held', 'another writer holds the session', { sessionId });
+        }
+        session.abortedByCancel = true;
+        session.pendingInput = [];
+        session.answer?.resolve();
+        session.answer = undefined;
+        session.queue.length = 0;
+        if (session.running) {
+          this.emit(session, 'turn/end', { reason: { kind: 'aborted', origin: 'session/cancel' } });
+          session.running = false;
+        }
+        session.changeCounter += 1;
+        return { ok: true, value: { accepted: true } };
+      }
+      case 'session/rename': {
+        const session = this.lifecycleSessionOf(args);
+        const result = this.sessionRename(args);
+        if (session !== undefined && isSuccessValue(result)) session.title = String(result.value.title);
+        return result;
+      }
+      case 'session/list': {
+        if (this.lifecycleSessions.size === 0) return undefined;
+        return {
+          ok: true,
+          value: {
+            items: [...this.lifecycleSessions.values()].map(session => ({
+              sessionId: session.id,
+              agentAvailable: true,
+              running: session.running,
+              blank: session.events.length === 0,
+              updatedAt: Date.now(),
+              ...(session.cwd !== undefined ? { cwd: session.cwd } : {}),
+            })),
+          },
+        };
+      }
+      default: return undefined;
+    }
+  }
+
+  /** One scripted turn: queue → running → (question pause) → answer → turn/end. */
+  private runTurn(session: FixtureLifecycleSession, script: FixtureTurnScript): void {
+    const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+    const startDelay = script.startDelayMs ?? 250;
+    const pace = script.paceMs ?? 100;
+    void (async () => {
+      await sleep(startDelay);
+      if (session.abortedByCancel || session.queue.length === 0) return;
+      session.queue.shift();
+      session.running = true;
+      session.changeCounter += 1;
+      this.emit(session, 'turn/start', {});
+      if (script.question === true) {
+        session.answer = Promise.withResolvers<void>();
+        session.pendingInput = ['question'];
+        this.emit(session, 'agent/question', { questions: [{ id: 'color', question: 'Pick one', options: [{ label: 'blue' }, { label: 'green' }] }] });
+        session.changeCounter += 1;
+        await session.answer.promise;
+        if (session.abortedByCancel) return;
+      }
+      await sleep(pace);
+      if (session.abortedByCancel) return;
+      this.emit(session, 'assistant/message', { text: script.finalText ?? 'DONE' });
+      session.changeCounter += 1;
+      await sleep(pace);
+      if (session.abortedByCancel) return;
+      this.emit(session, 'turn/end', { reason: { kind: script.reasonKind ?? 'completed' } });
+      session.running = false;
+      session.changeCounter += 1;
+    })();
+  }
+
+  private sessionWaitLifecycle(args: Record<string, unknown>): unknown {
+    const request = this.requestOf(args);
+    const sessionId = typeof request?.sessionId === 'string' ? request.sessionId : '';
+    const session = this.lifecycleSessions.get(sessionId);
+    if (session === undefined) return undefined;
+    const timeoutMs = typeof request?.timeoutMs === 'number' ? request.timeoutMs : 30_000;
+    const afterSeq = typeof request?.afterSeq === 'number' ? request.afterSeq : 0;
+    const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+    const deadline = Date.now() + timeoutMs;
+    return (async () => {
+      while (Date.now() < deadline) {
+        if (this.heldSessions.has(sessionId)) {
+          return failure('session/writer-held', 'another writer holds the session', { sessionId });
+        }
+        if (session.pendingInput.length > 0) {
+          return { ok: true, value: { reason: 'input-required', state: this.lifecycleState(session), output: { records: this.recordsAfter(session, afterSeq), truncated: false } } };
+        }
+        const records = this.recordsAfter(session, afterSeq);
+        if (records.length > 0) {
+          return { ok: true, value: { reason: 'idle', state: this.lifecycleState(session), output: { records, truncated: false } } };
+        }
+        await sleep(15);
+      }
+      return failure('session/wait-timeout', 'No Session state arrived before the wait deadline', {});
+    })();
+  }
+
+  private sessionEventsLifecycle(args: Record<string, unknown>): unknown {
+    const request = this.requestOf(args);
+    const address = request?.address as { kind?: unknown; sessionId?: unknown } | undefined;
+    const sessionId = typeof address?.sessionId === 'string' ? address.sessionId : '';
+    const session = this.lifecycleSessions.get(sessionId);
+    if (session === undefined) return undefined;
+    const lo = typeof request?.throughSeq === 'number' ? request.throughSeq : 0;
+    const hi = typeof request?.beforeSeq === 'number' ? request.beforeSeq : Number.MAX_SAFE_INTEGER;
+    const max = typeof request?.maxMessages === 'number' ? request.maxMessages : 50;
+    const eligible = session.events.filter(record => record.seq > lo && record.seq < hi);
+    const page = eligible.slice(-max).map(record => ({ ...record }));
+    return {
+      ok: true,
+      value: {
+        records: page,
+        hasMore: eligible.length > page.length,
+        cursor: page.length > 0 ? page[page.length - 1].seq : lo,
+      },
     };
   }
 
@@ -228,11 +532,15 @@ export class GatewayFixture {
     }
     const args = payload.args as Record<string, unknown>;
     this.apiCalls.push({ endpoint, method: record.method, rpcId, args, cookie, host });
-    const result = this.dispatch(endpoint, args);
+    const result = await this.dispatch(endpoint, args);
     reply({ type: 'server-response', rpcId, result });
   }
 
   private dispatch(endpoint: string, args: Record<string, unknown>): unknown {
+    if (this.lifecycle) {
+      const lifecycle = this.dispatchLifecycle(endpoint, args);
+      if (lifecycle !== undefined) return lifecycle;
+    }
     switch (endpoint) {
       case 'session/create': return this.sessionCreate(args);
       case 'session/selectModel': return this.sessionSelectModel(args);
@@ -292,6 +600,7 @@ export class GatewayFixture {
       entry.value = { ...selected };
       entry.revision += 1;
     }
+    this.syncCatalogDefault();
     return { ok: true, value: { selected } };
   }
 
@@ -394,6 +703,7 @@ export class GatewayFixture {
     }
     entry.value = { ...entry.value, ...args.patch };
     entry.revision += 1;
+    this.syncCatalogDefault();
     return { ok: true, value: { ns: entry.ns, revision: entry.revision, value: structuredClone(entry.value), autoGenerate: true } };
   }
 }

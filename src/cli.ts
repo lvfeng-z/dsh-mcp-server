@@ -6,6 +6,11 @@ import { inspectRuntime } from './runtime.js';
 import { createHarness } from './dsh-client.js';
 import { runSmoke } from './smoke.js';
 import { loadConfig } from './config.js';
+import { GatewayClient } from './gateway/client.js';
+import { AttachStore } from './store/attach-store.js';
+import { AttachTaskManager } from './task/attach-manager.js';
+import { createAttachMcpServer } from './mcp-server.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { bridgeStdio, daemonControl } from './ipc/connection.js';
 import { runDaemon } from './ipc/daemon.js';
 
@@ -21,7 +26,9 @@ async function main() {
   const [command] = positionals;
   if (command === 'serve') {
     if (!values.config) throw new Error('Usage: serve --stdio --config PATH');
-    await bridgeStdio(loadConfig(values.config));
+    const config = loadConfig(values.config);
+    if (config.mode === 'attach') await serveAttach(config);
+    else await bridgeStdio(config);
     return;
   }
   if (command === 'daemon') {
@@ -77,3 +84,28 @@ async function main() {
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; });
+
+/**
+ * Attach serve: no daemon, no runtime spawn — this process talks to the Web
+ * instance over HTTP directly and owns the thin attach.sqlite (plan §5.6/§5.7).
+ */
+async function serveAttach(config: ReturnType<typeof loadConfig>) {
+  if (config.mode !== 'attach' || config.gateway === undefined) throw new Error('serve requires mode "attach" with a gateway section');
+  const client = new GatewayClient({
+    baseUrl: config.gateway.base_url,
+    ...(config.gateway.host_file !== undefined ? { hostFile: config.gateway.host_file } : {}),
+    ...(config.gateway.token_file !== undefined ? { tokenFile: config.gateway.token_file } : {}),
+  });
+  const store = new AttachStore(resolve(config.state_dir, 'attach.sqlite'));
+  const tasks = new AttachTaskManager(config, client, store);
+  try {
+    await tasks.recoverPendingModelSwitches();
+  } catch (error) {
+    console.error('Startup default-model recovery could not reach the gateway:', error instanceof Error ? error.message : error);
+  }
+  const server = createAttachMcpServer(tasks);
+  server.server.onclose = () => tasks.closeResources();
+  process.once('SIGINT', () => tasks.closeResources());
+  process.once('SIGTERM', () => tasks.closeResources());
+  await server.connect(new StdioServerTransport());
+}

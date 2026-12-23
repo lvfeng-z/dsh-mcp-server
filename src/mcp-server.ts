@@ -2,6 +2,9 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { TaskManager } from './task/manager.js';
+import { AttachTaskManager, hintForCode } from './task/attach-manager.js';
+import { isGatewayError } from './gateway/errors.js';
+import type { AttachRunState } from './store/attach-store.js';
 
 const id = z.string().min(1);
 const text = z.string().min(1).refine(value => value.trim().length > 0, 'Cannot be blank');
@@ -39,5 +42,60 @@ export function createMcpServer(tasks: TaskManager) {
     async args => result(await tasks.close(args.session_id)));
   server.registerTool('dsh_resume', { description: 'Reopen an idle previously closed session through DSH native session recovery, without submitting a new task.', inputSchema: { session_id: id } },
     async args => result(await tasks.resume(args.session_id)));
+  return server;
+}
+
+/** One structured tool-level failure: code, message, details, and the pinned hint when one exists. */
+function gatewayErrorResult(error: unknown): CallToolResult | undefined {
+  if (!isGatewayError(error)) return undefined;
+  const hint = hintForCode(error.code);
+  const data = JSON.parse(JSON.stringify({ error: error.code, message: error.message, ...error.details, ...(hint !== undefined ? { hint } : {}) })) as Record<string, unknown>;
+  return { isError: true, structuredContent: data, content: [{ type: 'text', text: JSON.stringify(data) }] };
+}
+
+/**
+ * Attach-mode tool surface: same 11 tool names, gateway-backed semantics
+ * (plan §6). `dsh_start` / `dsh_send` gain optional `provider` / `model`;
+ * `dsh_respond` is the retired stub.
+ */
+export function createAttachMcpServer(tasks: AttachTaskManager) {
+  const server = new McpServer({ name: 'dsh-mcp-server', version: '0.1.0' });
+  const readOnly = { readOnlyHint: true };
+  const call = (handler: (args: Record<string, unknown>) => Record<string, unknown> | Promise<Record<string, unknown>>) =>
+    async (args: Record<string, unknown>): Promise<CallToolResult> => {
+      try { return result(await handler(args)); }
+      catch (error) {
+        const mapped = gatewayErrorResult(error);
+        if (mapped !== undefined) return mapped;
+        throw error;
+      }
+    };
+  const modelArgs = (args: Record<string, unknown>) =>
+    args.provider === undefined && args.model === undefined
+      ? undefined
+      : { provider: args.provider as string | undefined, model: args.model as string | undefined };
+
+  server.registerTool('dsh_runtime_info', { description: 'Report attach-mode facts: Web gateway connectivity, host pid, available models and configured execution profiles.', annotations: readOnly, inputSchema: { workspace: text.optional(), execution_profile: id.optional() } },
+    call(args => tasks.runtimeInfo(args.workspace as string | undefined, args.execution_profile as string | undefined)));
+  server.registerTool('dsh_start', { description: 'Delegate a task to the Web DSH instance in an authorized workspace; optionally pin provider/model for this task (the Web default is restored afterwards). Returns session_id and run_id with state queued.', inputSchema: { workspace: text, task: text, execution_profile: id.optional(), request_id: id.optional(), provider: id.optional(), model: id.optional() } },
+    call(args => tasks.start(args.workspace as string, args.task as string, args.execution_profile as string | undefined, args.request_id as string | undefined, modelArgs(args))));
+  server.registerTool('dsh_send', { description: 'Send a follow-up task to an existing attach session; optionally pin provider/model for this turn (the Web default is restored afterwards). Monitor the returned run_id.', inputSchema: { session_id: id, message: text, request_id: id.optional(), provider: id.optional(), model: id.optional() } },
+    call(args => tasks.send(args.session_id as string, args.message as string, args.request_id as string | undefined, modelArgs(args))));
+  server.registerTool('dsh_status', { description: 'Query task status against the gateway, including pending questions (answer them in the Web GUI), the actual model, and the final answer.', annotations: readOnly, inputSchema: { session_id: id, run_id: id.optional() } },
+    call(args => tasks.status(args.session_id as string, args.run_id as string | undefined)));
+  server.registerTool('dsh_events', { description: 'Read a page of gateway session events after a cursor (DSH seq). Use next_cursor to continue.', annotations: readOnly, inputSchema: { session_id: id, run_id: id.optional(), cursor: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(50).optional() } },
+    call(args => tasks.events(args.session_id as string, args.run_id as string | undefined, args.cursor as number | undefined, args.limit as number | undefined)));
+  server.registerTool('dsh_list', { description: 'List attach sessions merged with legacy spawn sessions (read-only, mode spawn), optionally filtered by workspace or last run state.', annotations: readOnly, inputSchema: { workspace: text.optional(), status: state.optional(), cursor: z.number().int().min(0).optional() } },
+    call(args => tasks.list(args.workspace as string | undefined, args.status as AttachRunState | undefined, args.cursor as number | undefined)));
+  server.registerTool('dsh_wait', { description: 'Wait via session/wait for completion or a pending user interaction, for at most timeout_ms (default 5000). Timeout does not cancel execution.', annotations: readOnly, inputSchema: { run_id: id, timeout_ms: z.number().int().min(0).max(25_000).optional() } },
+    call(args => tasks.wait(args.run_id as string, args.timeout_ms as number | undefined)));
+  server.registerTool('dsh_respond', { description: 'Retired: DSH questions and approvals appear directly in the Web GUI. This stub only returns the retirement notice and never touches the gateway.', inputSchema: { session_id: id, interaction_id: id, response: z.union([z.object({ outcome: z.enum(['allowed-once', 'rejected', 'cancelled']) }), z.object({ cancelled: z.literal(true) }), z.object({ answers: z.array(z.object({ id, selected: z.array(z.string()), custom: z.string().optional() })) })]) } },
+    call(() => tasks.respond()));
+  server.registerTool('dsh_cancel', { description: 'Cancel the current turn through the gateway; the session stays in the Web instance. A missing gateway session counts as already ended.', inputSchema: { session_id: id, run_id: id.optional() } },
+    call(args => tasks.cancel(args.session_id as string, args.run_id as string | undefined)));
+  server.registerTool('dsh_close', { description: 'Mark an attach session closed locally; no gateway call is made and the session stays in the Web instance. Idempotent.', inputSchema: { session_id: id } },
+    call(args => tasks.close(args.session_id as string)));
+  server.registerTool('dsh_resume', { description: 'Compatibility alias of dsh_status: DSH restores sessions implicitly, so resuming equals reading the status.', annotations: readOnly, inputSchema: { session_id: id } },
+    call(args => tasks.resume(args.session_id as string)));
   return server;
 }
