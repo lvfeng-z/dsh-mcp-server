@@ -107,11 +107,13 @@ async function findDaemon(config: ServiceConfig, action: Action, autoStart: bool
     if (!started) { startDetached(config, location); started = true; }
     await delay(150);
   } while (Date.now() < deadline);
-  throw new Error(`DSH MCP daemon unavailable; start it with daemon --config ${config.config_path}. Log: ${location.log}`);
+  throw new Error(`DSH MCP daemon unavailable; start it from an independent Windows terminal with daemon start --config ${config.config_path}. Log: ${location.log}`);
 }
 
 export async function bridgeStdio(config: ServiceConfig) {
-  const { socket } = await findDaemon(config, 'attach', true);
+  // The bridge can be owned by a client's Windows Job Object. The daemon must
+  // already have been started independently of that client.
+  const { socket } = await findDaemon(config, 'attach', false);
   const close = () => { process.stdin.unpipe(socket); process.stdin.pause(); socket.destroy(); };
   socket.on('error', error => { console.error('DSH MCP IPC disconnected:', error.message); close(); });
   socket.once('close', close);
@@ -120,8 +122,8 @@ export async function bridgeStdio(config: ServiceConfig) {
   process.stdin.pipe(socket);
 }
 
-export async function daemonControl(config: ServiceConfig, action: 'status' | 'stop') {
-  const { socket, descriptor, reply } = await findDaemon(config, action, false);
+export async function daemonControl(config: ServiceConfig, action: 'start' | 'status' | 'stop') {
+  const { socket, descriptor, reply } = await findDaemon(config, action === 'start' ? 'status' : action, action === 'start');
   socket.destroy();
   if (action === 'stop') {
     const location = locate(config);

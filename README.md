@@ -25,33 +25,36 @@ npm run smoke -- --profile sdk-preset
 npm run test:mcp
 npm run test:codex
 npm run test:daemon
+npm run test:workspace
 ```
 
 `smoke` 通过本地模拟 Messages API 驱动真实的本机 DSH 运行时，并验证 SDK 握手、任务返回、会话事件、失败握手、未知会话、工作目录和跨进程会话恢复。测试 home 和工作区在 `.smoke/` 中创建并保留，以便诊断。
 
-`test:mcp` 经官方 MCP SDK 客户端调用 11 个工具，验证实际工作区文件写入、状态与事件分页、输入去重、非法工作区、原生会话恢复、用户问题、拒绝审批和取消。`test:codex` 启动本机 Codex app-server，使用其 `mcpServerStatus/list` 和 `mcpServer/tool/call` 接口实际连接同一个 MCP Server，完成分派、查询、文件写入、关闭和续接。默认测试使用隔离的模拟模型与真实 DSH 进程，无需外部模型请求；Codex 测试配置存于临时 CODEX_HOME。
+`test:mcp` 经官方 MCP SDK 客户端调用 11 个工具，验证实际工作区文件写入、状态与事件分页、输入去重、非法工作区、原生会话恢复、用户问题、拒绝审批和取消。`test:codex` 启动本机 Codex app-server，使用其 `mcpServerStatus/list` 和 `mcpServer/tool/call` 接口实际连接同一个 MCP Server，完成分派、查询、文件写入、关闭和续接，并在异步子代理等待期间禁用、重新启用 MCP，验证 daemon PID 保持一致、任务最终回复以及取消。默认测试使用隔离的模拟模型与真实 DSH 进程，无需外部模型请求；Codex 测试配置存于临时 CODEX_HOME。
 
-`test:daemon` 使用真实 Windows 命名管道及不同 MCP 客户端测试断线接续、单实例约束、SQLite 持久状态、工作区独立取消、正常停止和强制中断后的恢复。SQLite 单元测试另外覆盖未确认提交去重、过期事件清理及游标。
+`test:daemon` 使用真实 Windows 命名管道及不同 MCP 客户端测试 daemon 未启动时接入进程的明确拒绝、断线接续、单实例约束、SQLite 持久状态、工作区独立取消、正常停止和强制中断后的恢复。SQLite 单元测试另外覆盖未确认提交去重、过期事件清理及游标。
+
+`test:workspace` 使用隔离 DSH_HOME、真实 DSH Web 进程与本地模拟模型，通过 Web 工作区控制器验证现有工作区复用、Web 离线期间的待处理会话、重启后的自动归属和既有成员保留。
 
 ## 通用 MCP 服务
 
 复制 `config.example.json` 为使用者的配置文件，根据现有 DSH 设置填写模型路由、DSH_HOME、可信 patch 和授权工作区。配置中的相对路径以配置文件目录为基准，MCP 工具调用的 `workspace` 应使用项目绝对路径。
 
-当前 NVM 默认 Node.js 下执行：
+在独立 Windows 用户终端先启动 daemon 后，当前 NVM 默认 Node.js 下的 MCP 接入命令为：
 
 ```powershell
 node dist/cli.js serve --stdio --config C:/path/to/config.json
 ```
 
-`serve` 是标准 MCP stdio 接入进程。它连接同一配置对应的本地 daemon；未启动时尝试在当前用户环境中独立启动。关闭某个 MCP 客户端只关闭其连接，daemon 及正在执行的任务继续运行。在受限的客户端环境中建议先从正常用户终端启动 daemon。
+`serve` 是标准 MCP stdio 接入进程。它连接同一配置对应的本地 daemon；未启动时返回明确的启动命令。关闭某个 MCP 客户端只关闭其连接，daemon 及正在执行的任务继续运行。Windows 客户端可能在 MCP 刷新时终止其 Job Object 中的所有子进程。必须从独立的正常用户终端先启动 daemon，`serve` 只连接已有服务。
 
 ```powershell
-node dist/cli.js daemon --config C:/path/to/config.json
+node dist/cli.js daemon start --config C:/path/to/config.json
 node dist/cli.js daemon status --config C:/path/to/config.json
 node dist/cli.js daemon stop --config C:/path/to/config.json
 ```
 
-第一条命令前台启动单实例任务服务，第二、三条可从其他终端执行。默认仅使用 Windows 本地命名管道及每次启动生成的访问令牌，服务状态和令牌文件默认位于用户主目录的 `.dsh-mcp-server/<配置路径摘要>/` 下。可在配置中指定 `state_dir`（相对路径基于配置文件），该目录应位于当前用户私有、受 Windows ACL 保护的位置。多个客户端应使用同一配置和 state_dir。daemon 不监听 TCP 端口。
+第一条命令后台启动单实例任务服务，也可省略 `start` 在前台运行。第二、三条可从其他终端执行。默认仅使用 Windows 本地命名管道及每次启动生成的访问令牌，服务状态和令牌文件默认位于用户主目录的 `.dsh-mcp-server/<配置路径摘要>/` 下。可在配置中指定 `state_dir`（相对路径基于配置文件），该目录应位于当前用户私有、受 Windows ACL 保护的位置。多个客户端应使用同一配置和 state_dir。daemon 不监听 TCP 端口。
 
 标准 MCP 客户端配置示例：
 
@@ -80,7 +83,25 @@ node dist/cli.js daemon stop --config C:/path/to/config.json
 | `dsh_cancel` | 停止活动轮次并关闭其运行时。 |
 | `dsh_close`, `dsh_resume` | 关闭空闲运行时及按 DSH 原生会话恢复。 |
 
-`dsh_start` 和 `dsh_send` 返回业务 `session_id` 与 `run_id`，调用方可并行查询进度。`dsh_wait` 默认最多等待 5 秒，可重复调用；`awaiting_user` 表示需通过 `dsh_respond` 提交交互响应。任务的 `completed` 表示 DSH 完成执行，调用方根据实际任务验收条件继续审查。
+`dsh_start` 和 `dsh_send` 返回业务 `session_id` 与 `run_id`，调用方可并行查询进度。`dsh_wait` 默认最多等待 5 秒，可重复调用；`awaiting_user` 表示需通过 `dsh_respond` 提交交互响应。任务的 `completed` 表示 DSH 根会话及本轮异步子代理均已结束，包含子代理结果唤醒根会话后的最终回复。调用方根据实际任务验收条件继续审查。
+
+### DSH Web 工作区归属
+
+在与 MCP 共用 DSH_HOME 的 Web profile 的 `cordis.patch.yml` 中追加以下插件配置（路径和授权根目录按实际配置替换）。
+
+```yaml
+- insert:
+    - id: dsh-mcp-web-workspace-sync
+      name: 'E:/code/lvfeng/dsh-mcp-server/dist/web-workspace-sync.js'
+      config:
+        queueDir: 'C:/Users/Adminstrator/.dsh/mcp-workspace-sync'
+        allowedRoots:
+          - 'E:/code/lvfeng'
+```
+
+MCP 在 SDK 建立会话并确认原生工作目录后，将归属请求持久化到 `DSH_HOME/mcp-workspace-sync`。Web 插件校验原生会话头与授权目录，通过 DSH 的工作区注册表复用真实路径完全匹配的工作区（保留名称与 ID），或创建该目录对应的工作区，并挂接原生会话 ID。在原生会话有消息后，插件向 Web 客户端发布会话列表新增事件。Web 在线时自动处理；离线时请求保留，待下次 Web 启动处理。一个 DSH_HOME 应由一个 Web 主机负责工作区管理。首次续接历史 MCP 会话时也会生成归属请求。
+
+`dsh_status`、`dsh_wait` 和 `dsh_list` 返回 `web_workspace`：`not_queued` 表示还未提交归属请求，`pending` 表示等待 Web 处理，`attached` 表示 Web 已确认归属并提供工作区 ID、路径和标题，`rejected` 表示校验拒绝，`unavailable` 表示读取状态失败。归属确认记录的是首次成功关联；用户在 Web 中删除或调整工作区后，历史确认不会自动重写其操作。
 
 ### 断线重连与重启恢复
 

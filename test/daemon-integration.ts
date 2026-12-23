@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createConnection } from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
 import { readFile } from 'node:fs/promises';
@@ -56,6 +56,12 @@ async function assertSingleton() {
 }
 
 try {
+  const missing = spawnSync(process.execPath, [cli, 'serve', '--stdio', '--config', fixture.configPath], { encoding: 'utf8', timeout: 10_000, windowsHide: true });
+  assert.notEqual(missing.status, 0);
+  assert.match(missing.stderr, /independent Windows terminal/);
+  assert.equal(readDescriptor(config, locate(config)), undefined);
+  console.log('MCP bridge does not launch a daemon inside its process tree');
+  fixture.startDaemon();
   const a = await connect('phase3-client-a');
   const originalPid = await daemonPid();
   await assertSingleton();
@@ -98,6 +104,7 @@ try {
   assert.equal((await ensureCompleted(b, followup.run_id)).result, fixture.marker);
   await disconnect(b);
   await daemonControl(config, 'stop');
+  fixture.startDaemon();
   const c = await connect('phase3-client-c');
   const restartedPid = await daemonPid();
   assert.notEqual(restartedPid, originalPid);
@@ -132,6 +139,7 @@ try {
   process.kill(restartedPid, 'SIGKILL');
   await disconnect(c);
   await delay(600);
+  fixture.startDaemon();
   const d = await connect('phase3-client-d');
   const interrupted = await call<Status>(d, 'dsh_status', { session_id: question.session_id, run_id: question.run_id });
   assert.equal(interrupted.state, 'interrupted', JSON.stringify(interrupted));
@@ -160,6 +168,7 @@ try {
   await until(() => fixture.slowRequests > priorSlowCount, 'graceful shutdown target');
   await daemonControl(config, 'stop');
   await disconnect(d);
+  fixture.startDaemon();
   const e = await connect('phase3-client-e');
   const stopped = await call<Status>(e, 'dsh_status', { session_id: first.session_id, run_id: active.run_id });
   assert.equal(stopped.state, 'interrupted'); assert(stopped.recovery_required);

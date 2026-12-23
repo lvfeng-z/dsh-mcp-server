@@ -25,10 +25,10 @@ async function main() {
     return;
   }
   if (command === 'daemon') {
-    if (!values.config) throw new Error('Usage: daemon [status|stop] --config PATH');
+    if (!values.config) throw new Error('Usage: daemon [start|status|stop] --config PATH');
     const config = loadConfig(values.config);
     const action = positionals[1];
-    if (action === 'status' || action === 'stop') console.log(JSON.stringify(await daemonControl(config, action), null, 2));
+    if (action === 'start' || action === 'status' || action === 'stop') console.log(JSON.stringify(await daemonControl(config, action), null, 2));
     else if (action === undefined) await runDaemon(config);
     else throw new Error(`Unknown daemon action: ${action}`);
     return;

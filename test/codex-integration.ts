@@ -13,7 +13,7 @@ type RpcResult = Record<string, unknown>;
 type Status = { session_id: string; run_id: string; state: string; result?: string; error?: string; runtime_open: boolean };
 const { values } = parseArgs({ options: { live: { type: 'boolean' }, home: { type: 'string' }, provider: { type: 'string' }, model: { type: 'string' }, patch: { type: 'string', multiple: true } } });
 if (values.live && (!values.home || !values.provider || !values.model)) throw new Error('Live test requires --home, --provider and --model');
-const fixture = await makeFixture();
+const fixture = await makeFixture({ idle_runtime_timeout_ms: 1200 });
 const codexHome = join(fixture.root, 'codex-home');
 if (values.live) {
   await writeFile(fixture.configPath, JSON.stringify({ dsh_home: resolve(values.home!), state_dir: fixture.stateDir, allowed_workspaces: [fixture.workspace], profiles: { default: { provider: values.provider, model: values.model, patches: values.patch?.map(p => resolve(p)) ?? [], permission_mode: 'workspace-write' } } }));
@@ -36,6 +36,7 @@ async function independentClient(name: string) {
   await client.connect(new StdioClientTransport({ command: process.execPath, args: [resolve('dist/cli.js'), 'serve', '--stdio', '--config', fixture.configPath], env: { ...getDefaultEnvironment(), ...(values.live ? {} : fixture.env) } }));
   return client;
 }
+fixture.startDaemon(values.live ? {} : fixture.env);
 const preflight = await independentClient('phase3-daemon-preflight');
 await preflight.close();
 
@@ -124,6 +125,57 @@ try {
   assert.equal(second.result?.trim(), fixture.marker);
   if (!values.live) assert(fixture.restoredHistory);
   await tool('dsh_close', { session_id: first.session_id });
+  if (!values.live) {
+    const initialDaemon = JSON.parse(await readFile(join(fixture.stateDir, 'daemon.json'), 'utf8')) as { pid: number; instance_id: string };
+    const held = await tool<Status>('dsh_start', { workspace: fixture.workspace, task: 'PHASE4_DELEGATE', execution_profile: 'coding' });
+    let rootIdle = false;
+    let cursor = 0;
+    for (let i = 0; i < 120 && !(rootIdle && fixture.pendingChild); i++) {
+      const events = await tool<{ events: { type: string; data: { sessionId?: string; status?: string } }[]; next_cursor: number }>('dsh_events', { session_id: held.session_id, run_id: held.run_id, cursor, limit: 50 });
+      cursor = events.next_cursor;
+      rootIdle ||= events.events.some(event => event.type === 'session.status' && event.data.sessionId === held.session_id && event.data.status === 'idle');
+      if (!(rootIdle && fixture.pendingChild)) await delay(200);
+    }
+    assert(rootIdle && fixture.pendingChild, 'root must become idle while the child is held');
+    const waiting = await tool<Status>('dsh_wait', { run_id: held.run_id, timeout_ms: 1000 });
+    assert.equal(waiting.state, 'running');
+    const rejected = await rpc('mcpServer/tool/call', { threadId, server: 'dsh', tool: 'dsh_send', arguments: { session_id: held.session_id, message: 'must reject concurrent task' } });
+    assert(rejected.isError);
+    await rpc('config/value/write', { keyPath: 'mcp_servers.dsh.enabled', value: false, mergeStrategy: 'replace' });
+    await rpc('config/mcpServer/reload');
+    await rpc('mcpServerStatus/list', { threadId, detail: 'toolsAndAuthOnly' });
+    await delay(1500);
+    const during = JSON.parse(await readFile(join(fixture.stateDir, 'daemon.json'), 'utf8')) as { pid: number; instance_id: string };
+    assert.equal(during.instance_id, initialDaemon.instance_id);
+    process.kill(during.pid, 0);
+    await rpc('config/value/write', { keyPath: 'mcp_servers.dsh.enabled', value: true, mergeStrategy: 'replace' });
+    await rpc('config/mcpServer/reload');
+    await rpc('mcpServerStatus/list', { threadId, detail: 'toolsAndAuthOnly' });
+    assert.equal((await tool<Status>('dsh_status', { session_id: held.session_id })).state, 'running');
+    fixture.releaseChild();
+    const final = await wait(held.run_id);
+    assert.equal(final.state, 'completed', JSON.stringify(final));
+    assert.equal(final.result, `PARENT_FINAL ${fixture.marker}`);
+    const after = JSON.parse(await readFile(join(fixture.stateDir, 'daemon.json'), 'utf8')) as { pid: number; instance_id: string };
+    assert.equal(after.instance_id, initialDaemon.instance_id);
+    console.log('Codex MCP refresh: same daemon PID and original held child run completed with final parent response', after.pid);
+    await tool('dsh_close', { session_id: held.session_id });
+    const toCancel = await tool<Status>('dsh_start', { workspace: fixture.workspace, task: 'PHASE4_DELEGATE_CANCEL', execution_profile: 'coding' });
+    let cancelIdle = false;
+    let cancelCursor = 0;
+    for (let i = 0; i < 120 && !(cancelIdle && fixture.pendingCancelChild); i++) {
+      const events = await tool<{ events: { type: string; data: { sessionId?: string; status?: string } }[]; next_cursor: number }>('dsh_events', { session_id: toCancel.session_id, run_id: toCancel.run_id, cursor: cancelCursor, limit: 50 });
+      cancelCursor = events.next_cursor;
+      cancelIdle ||= events.events.some(event => event.type === 'session.status' && event.data.sessionId === toCancel.session_id && event.data.status === 'idle');
+      if (!(cancelIdle && fixture.pendingCancelChild)) await delay(200);
+    }
+    assert(cancelIdle && fixture.pendingCancelChild, 'root must become idle while cancellation child is held');
+    assert.equal((await tool<Status>('dsh_status', { session_id: toCancel.session_id })).state, 'running');
+    const cancelled = await tool<Status>('dsh_cancel', { session_id: toCancel.session_id, run_id: toCancel.run_id });
+    assert.equal(cancelled.state, 'cancelled');
+    assert.equal(cancelled.runtime_open, false);
+    console.log('Async child cancellation after root became idle: passed');
+  }
   const independent = await independentClient('phase3-standalone-client');
   try {
     const restored = await independent.callTool({ name: 'dsh_status', arguments: { session_id: first.session_id, run_id: followup.run_id } });

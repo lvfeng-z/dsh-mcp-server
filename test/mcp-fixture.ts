@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -23,12 +24,16 @@ export async function makeFixture(options: { idle_runtime_timeout_ms?: number } 
   const blockedFile = join(workspace, 'blocked.txt');
   await mkdir(workspace, { recursive: true });
   await mkdir(otherWorkspace, { recursive: true });
-  await writeFile(configPath, JSON.stringify({ dsh_home: home, state_dir: stateDir, allowed_workspaces: [workspace, otherWorkspace], profiles: { default: { provider: 'deepseek-official', model: 'deepseek-v4-flash', permission_mode: 'workspace-write' } }, interaction_timeout_ms: 20_000, ...options }));
+  await writeFile(configPath, JSON.stringify({ dsh_home: home, state_dir: stateDir, allowed_workspaces: [workspace, otherWorkspace], profiles: { default: { provider: 'deepseek-official', model: 'deepseek-v4-flash', permission_mode: 'workspace-write' }, coding: { dsh_profile: 'sdk-preset', provider: 'deepseek-official', model: 'deepseek-v4-flash', permission_mode: 'workspace-write' } }, interaction_timeout_ms: 20_000, ...options }));
   let requests = 0;
   let restoredHistory = false;
   let pendingSlow = false;
   let pendingHold = false;
   let pendingOther = false;
+  let pendingChild = false;
+  const childHold = Promise.withResolvers<void>();
+  let pendingCancelChild = false;
+  const cancelChildHold = Promise.withResolvers<void>();
   let slowRequests = 0;
   const hold = Promise.withResolvers<void>();
   const other = Promise.withResolvers<void>();
@@ -46,7 +51,16 @@ export async function makeFixture(options: { idle_runtime_timeout_ms?: number } 
     const toolNames = body.tools?.map(tool => tool.name) ?? [];
     let action: { name: string; args: Record<string, unknown> } | undefined;
     let text = '';
-    if (stage === 'PHASE2_WRITE' || stage === 'PHASE3_WRITE_HOLD') {
+    if (history.includes('PHASE4_DELEGATE')) {
+      if (history.includes('CHILD_RESULT')) text = `PARENT_FINAL ${marker}`;
+      else if (history.includes('tool_result')) text = 'WAITING_FOR_CHILD';
+      else if (toolNames.includes('subagent')) action = { name: 'subagent', args: { description: 'isolated child', name: 'held-child', prompt: history.includes('PHASE4_DELEGATE_CANCEL') ? 'PHASE4_CHILD_CANCEL' : 'PHASE4_CHILD' } };
+      else text = 'SUBAGENT_TOOL_MISSING';
+    } else if (history.includes('PHASE4_CHILD_CANCEL')) {
+      pendingCancelChild = true; await cancelChildHold.promise; text = 'UNEXPECTED_CANCEL_CHILD_COMPLETION';
+    } else if (history.includes('PHASE4_CHILD')) {
+      pendingChild = true; await childHold.promise; text = `CHILD_RESULT ${marker}`;
+    } else if (stage === 'PHASE2_WRITE' || stage === 'PHASE3_WRITE_HOLD') {
       if (stage === 'PHASE3_WRITE_HOLD' && !hasResult) { pendingHold = true; await hold.promise; }
       if (!hasResult && toolNames.includes('write')) action = { name: 'write', args: { file_path: file, content: marker } };
       else text = hasResult ? `WRITTEN ${marker}` : 'WRITE TOOL MISSING';
@@ -91,13 +105,14 @@ export async function makeFixture(options: { idle_runtime_timeout_ms?: number } 
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Fixture did not bind a TCP port');
   const env = { DEEPSEEK_BASE_URL: `http://127.0.0.1:${address.port}`, DEEPSEEK_API_KEY: 'sk-mcp-fixture', NO_PROXY: '127.0.0.1,localhost' };
-  return { root, workspace, otherWorkspace, file, blockedFile, configPath, stateDir, marker, env, get requests() { return requests; }, get restoredHistory() { return restoredHistory; }, get pendingSlow() { return pendingSlow; }, get slowRequests() { return slowRequests; }, get pendingHold() { return pendingHold; }, get pendingOther() { return pendingOther; }, releaseHold: hold.resolve, releaseOther: other.resolve,
+  return { root, workspace, otherWorkspace, file, blockedFile, configPath, stateDir, marker, env,
+    startDaemon: (environment: Record<string, string> = env) => { execFileSync(process.execPath, [resolve('dist/cli.js'), 'daemon', 'start', '--config', configPath], { env: { ...process.env, ...environment }, stdio: 'pipe', timeout: 45_000, windowsHide: true }); }, get requests() { return requests; }, get restoredHistory() { return restoredHistory; }, get pendingSlow() { return pendingSlow; }, get slowRequests() { return slowRequests; }, get pendingHold() { return pendingHold; }, get pendingOther() { return pendingOther; }, releaseHold: hold.resolve, releaseOther: other.resolve, get pendingChild() { return pendingChild; }, releaseChild: childHold.resolve, get pendingCancelChild() { return pendingCancelChild; },
     close: async () => {
       try {
         const descriptor = await stat(join(stateDir, 'daemon.json')).catch(error => { if (error.code === 'ENOENT') return undefined; throw error; });
         if (descriptor) await daemonControl(loadConfig(configPath), 'stop');
       } finally {
-        hold.resolve(); other.resolve();
+        hold.resolve(); other.resolve(); childHold.resolve(); cancelChildHold.resolve();
         await new Promise<void>((resolve, reject) => { server.close(error => error ? reject(error) : resolve()); server.closeAllConnections(); });
       }
     } };

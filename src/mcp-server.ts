@@ -23,7 +23,7 @@ export function createMcpServer(tasks: TaskManager) {
     async args => result(tasks.start(args.workspace, args.task, args.execution_profile, args.request_id)));
   server.registerTool('dsh_send', { description: 'Send a follow-up task to an existing idle DSH session, preserving its original conversation. Monitor the returned run_id.', inputSchema: { session_id: id, message: text, request_id: id.optional() } },
     async args => result(tasks.send(args.session_id, args.message, args.request_id)));
-  server.registerTool('dsh_status', { description: 'Query current task status, final answer if available, and outstanding questions or approvals.', annotations: readOnly, inputSchema: { session_id: id, run_id: id.optional() } },
+  server.registerTool('dsh_status', { description: 'Query current task status, Web workspace attachment status, final answer if available, and outstanding questions or approvals.', annotations: readOnly, inputSchema: { session_id: id, run_id: id.optional() } },
     async args => result(tasks.status(args.session_id, args.run_id)));
   server.registerTool('dsh_events', { description: 'Read a bounded page of DSH notifications and task events after a cursor. Use next_cursor to read subsequent events.', annotations: readOnly, inputSchema: { session_id: id, run_id: id.optional(), cursor: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(50).optional() } },
     async args => result(tasks.events(args.session_id, args.run_id, args.cursor, args.limit)));

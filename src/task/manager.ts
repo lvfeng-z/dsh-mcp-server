@@ -2,10 +2,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { DeepSeekHarness, HarnessNotification, SdkUserQuestionRequest, SdkUserQuestionResult } from '@deepseek-ai/dsh-sdk-client';
 import { createHarness } from '../dsh-client.js';
+import { runSessionTree } from './run-session-tree.js';
 import { inspectRuntime } from '../runtime.js';
 import { containsPath, directory, type ServiceConfig } from '../config.js';
 import { TaskStore, type RunState, type RunRecord, type SessionRecord } from '../store/task-store.js';
 import { z } from 'zod';
+import { attachmentStatus, enqueueAttachment, queueDirectory } from '../workspace-sync.js';
 
 type ApprovalResult = { outcome: 'allowed-once' | 'rejected' | 'cancelled' };
 type InteractionResult = ApprovalResult | SdkUserQuestionResult;
@@ -109,7 +111,8 @@ export class TaskManager {
     return { session_id: run.session.id, run_id: run.id, state: run.state, workspace: run.session.workspace, execution_profile: run.session.profileName,
       started_at: run.started_at, updated_at: run.updated_at, submission_state: run.submission_state, message_id: run.message_id, input_digest: run.input_digest, finish_reason: run.finish_reason, result: run.result, error: run.error,
       interactions: [...run.session.interactions.values()].map(({ id, kind, details, expires_at }) => ({ interaction_id: id, kind, details, expires_at })), runtime_open: Boolean(run.session.harness),
-      recovery_required: run.session.recoveryRequired, runtime_cleanup_uncertain: Boolean(run.session.cleanupUncertain), node_version: run.node_version, dsh_version: run.dsh_version };
+      recovery_required: run.session.recoveryRequired, runtime_cleanup_uncertain: Boolean(run.session.cleanupUncertain), node_version: run.node_version, dsh_version: run.dsh_version,
+      web_workspace: attachmentStatus(queueDirectory(this.config.dsh_home), run.session.id) };
   }
 
   private duplicate(requestId: string | undefined, signature: string) {
@@ -237,6 +240,7 @@ export class TaskManager {
       if (!session.established) { this.store.established(session.id); session.established = true; }
       const actual = directory(await harness.session(session.id).getWorkingDirectory());
       if (actual !== session.workspace) throw new Error(`DSH workspace mismatch: ${actual}`);
+      enqueueAttachment(queueDirectory(this.config.dsh_home), { session_id: session.id, workspace: actual });
       return harness;
     } catch (error) {
       await this.closeHarness(session);
@@ -254,7 +258,7 @@ export class TaskManager {
       // Persist the uncertainty before sending any task content across the SDK connection.
       run.submission_state = 'unconfirmed';
       this.change(run, 'running');
-      const result = await harness.run(text, { sessionId: session.id, onNotification: notification => this.notify(run, notification) });
+      const result = await runSessionTree(harness, session.id, text, notification => this.notify(run, notification));
       if (run.cancel) return;
       run.submission_state = 'admitted';
       run.finish_reason = result.finishReason ?? undefined;

@@ -9,6 +9,7 @@ type Status = { session_id: string; run_id: string; state: string; result?: stri
 const fixture = await makeFixture();
 const client = new Client({ name: 'dsh-mcp-server-integration', version: '1.0.0' });
 try {
+  fixture.startDaemon();
   await client.connect(new StdioClientTransport({ command: process.execPath, args: [resolve('dist/cli.js'), 'serve', '--stdio', '--config', fixture.configPath], env: { ...getDefaultEnvironment(), ...fixture.env } }));
   async function call<T>(name: string, args: Record<string, unknown> = {}) {
     const output = await client.callTool({ name, arguments: args });
