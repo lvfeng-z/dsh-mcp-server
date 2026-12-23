@@ -7,6 +7,7 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "tsc -p tsconfig.test.json && node --test .test-dist/test/*.test.js",
+    "test:attach": "tsc -p tsconfig.test.json && node --test .test-dist/test/gateway-client.test.js",
     "doctor": "node dist/cli.js doctor",
     "smoke": "node dist/cli.js smoke",
     "test:mcp": "npm run build && tsc -p tsconfig.test.json && node .test-dist/test/mcp-integration.js",
