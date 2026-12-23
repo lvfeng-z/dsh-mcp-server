@@ -2,6 +2,13 @@
 
 本工程使用 TypeScript、官方 `@deepseek-ai/dsh-sdk-client` 和官方 `@modelcontextprotocol/sdk`。已实现 DSH SDK 控制层、标准 MCP stdio 接入、独立常驻任务服务及 SQLite 持久状态。
 
+## 运行模式：attach（缺省）与 spawn（显式）
+
+配置中的 `mode` 字段决定 `serve` 的执行通道，缺省为 `attach`：
+
+- **attach（缺省）**：`serve --stdio` 由本进程直接通过 HTTP 连接已运行的 DSH Web 实例（配置 `gateway.base_url`，可含 `host_file` / `token_file`），不 spawn DSH 子进程，也不再需要 daemon。没有 `mode` 字段的配置即按 attach 解析，因此必须提供 `gateway` 节（至少 `base_url`），否则配置解析失败。attach 下 `dsh_runtime_info` 回报 `mode: "attach"` 与 `spawn_capable: false`；提问与审批直接在 Web GUI 中作答，`dsh_respond` 为退役桩。
+- **spawn（显式）**：仅当配置显式写 `"mode": "spawn"` 时走旧路径——本地 daemon 加 spawn 的 DSH 运行时。本 README 其余章节（daemon 启动、`doctor`、`smoke`、SDK 版本对齐等）描述的是该模式；attach 下不适用。
+
 ## 运行环境
 
 使用当前默认 Node.js 及其全局安装的 `@deepseek-ai/dsh`。`doctor` 根据当前 Node.js 的 npm 全局模块目录读取 DSH 清单，将其真实入口显式传递给 SDK。SDK 和全局 DSH 的版本须匹配。

@@ -16,7 +16,7 @@ if (values.live && (!values.home || !values.provider || !values.model)) throw ne
 const fixture = await makeFixture({ idle_runtime_timeout_ms: 1200 });
 const codexHome = join(fixture.root, 'codex-home');
 if (values.live) {
-  await writeFile(fixture.configPath, JSON.stringify({ dsh_home: resolve(values.home!), state_dir: fixture.stateDir, allowed_workspaces: [fixture.workspace], profiles: { default: { provider: values.provider, model: values.model, patches: values.patch?.map(p => resolve(p)) ?? [], permission_mode: 'workspace-write' } } }));
+  await writeFile(fixture.configPath, JSON.stringify({ dsh_home: resolve(values.home!), state_dir: fixture.stateDir, mode: 'spawn', allowed_workspaces: [fixture.workspace], profiles: { default: { provider: values.provider, model: values.model, patches: values.patch?.map(p => resolve(p)) ?? [], permission_mode: 'workspace-write' } } }));
 }
 await mkdir(codexHome, { recursive: true });
 const toml = JSON.stringify;

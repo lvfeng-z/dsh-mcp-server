@@ -1,18 +1,21 @@
+/**
+ * CLI entry (plan §5.7). Top-level static imports cover the attach chain
+ * only; every spawn-only branch (doctor, smoke, the spawn serve bridge and
+ * the daemon subcommand) loads its module lazily via a dynamic import so the
+ * attach entry's static module graph stays free of the spawn-capable modules
+ * pinned by test/no-spawn.test.ts. Behavior is unchanged: each lazy module is
+ * imported exactly in the branch that uses it.
+ */
 import { parseArgs } from 'node:util';
 import { resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp } from 'node:fs/promises';
-import { inspectRuntime } from './runtime.js';
-import { createHarness } from './dsh-client.js';
-import { runSmoke } from './smoke.js';
 import { loadConfig } from './config.js';
 import { GatewayClient } from './gateway/client.js';
 import { AttachStore } from './store/attach-store.js';
 import { AttachTaskManager } from './task/attach-manager.js';
 import { createAttachMcpServer } from './mcp-server.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { bridgeStdio, daemonControl } from './ipc/connection.js';
-import { runDaemon } from './ipc/daemon.js';
 
 const { positionals, values } = parseArgs({ allowPositionals: true, options: {
   workspace: { type: 'string' }, home: { type: 'string' },
@@ -28,22 +31,22 @@ async function main() {
     if (!values.config) throw new Error('Usage: serve --stdio --config PATH');
     const config = loadConfig(values.config);
     if (config.mode === 'attach') await serveAttach(config);
-    else await bridgeStdio(config);
+    else await (await import('./ipc/connection.js')).bridgeStdio(config);
     return;
   }
   if (command === 'daemon') {
     if (!values.config) throw new Error('Usage: daemon [start|status|stop] --config PATH');
     const config = loadConfig(values.config);
     const action = positionals[1];
-    if (action === 'start' || action === 'status' || action === 'stop') console.log(JSON.stringify(await daemonControl(config, action), null, 2));
-    else if (action === undefined) await runDaemon(config);
+    if (action === 'start' || action === 'status' || action === 'stop') console.log(JSON.stringify(await (await import('./ipc/connection.js')).daemonControl(config, action), null, 2));
+    else if (action === undefined) await (await import('./ipc/daemon.js')).runDaemon(config);
     else throw new Error(`Unknown daemon action: ${action}`);
     return;
   }
-  const runtime = inspectRuntime();
   const workspace = resolve(values.workspace ?? '.smoke/中文 工作区');
   if (command === 'doctor') {
-    console.log(JSON.stringify({ ...runtime, workspace }, null, 2));
+    const { inspectRuntime } = await import('./runtime.js');
+    console.log(JSON.stringify({ ...inspectRuntime(), workspace }, null, 2));
     return;
   }
   if (command !== 'smoke') throw new Error('Usage: doctor | smoke [--workspace PATH] [--live --home PATH --provider ID --model ID --patch PATH]');
@@ -59,11 +62,13 @@ async function main() {
   };
   if (!values.live) {
     if (values.home || values.patch) throw new Error('The isolated fixture smoke creates its own home and does not accept --home or --patch.');
+    const { runSmoke } = await import('./smoke.js');
     await runSmoke(options);
     return;
   }
   const token = `DSH-SDK-${randomUUID()}`;
   let sessionId: string;
+  const { createHarness } = await import('./dsh-client.js');
   const first = createHarness(options);
   try {
     await first.start();

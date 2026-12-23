@@ -41,7 +41,8 @@ export type GatewayConfig = { base_url: string; host_file?: string; token_file?:
 const configSchema = z.object({
   dsh_home: z.string().min(1),
   state_dir: z.string().min(1).optional(),
-  mode: z.enum(['spawn', 'attach']).default('spawn'),
+  /** Defaults to "attach": spawn stays reachable only when a config explicitly sets mode (plan §5.8). */
+  mode: z.enum(['spawn', 'attach']).default('attach'),
   gateway: z.object({
     base_url: z.string().min(1),
     host_file: z.string().min(1).optional(),

@@ -24,7 +24,7 @@ export async function makeFixture(options: { idle_runtime_timeout_ms?: number } 
   const blockedFile = join(workspace, 'blocked.txt');
   await mkdir(workspace, { recursive: true });
   await mkdir(otherWorkspace, { recursive: true });
-  await writeFile(configPath, JSON.stringify({ dsh_home: home, state_dir: stateDir, allowed_workspaces: [workspace, otherWorkspace], profiles: { default: { provider: 'deepseek-official', model: 'deepseek-v4-flash', permission_mode: 'workspace-write' }, coding: { dsh_profile: 'sdk-preset', provider: 'deepseek-official', model: 'deepseek-v4-flash', permission_mode: 'workspace-write' } }, interaction_timeout_ms: 20_000, ...options }));
+        await writeFile(configPath, JSON.stringify({ dsh_home: home, state_dir: stateDir, mode: 'spawn', allowed_workspaces: [workspace, otherWorkspace], profiles: { default: { provider: 'deepseek-official', model: 'deepseek-v4-flash', permission_mode: 'workspace-write' }, coding: { dsh_profile: 'sdk-preset', provider: 'deepseek-official', model: 'deepseek-v4-flash', permission_mode: 'workspace-write' } }, interaction_timeout_ms: 20_000, ...options }));
   let requests = 0;
   let restoredHistory = false;
   let pendingSlow = false;

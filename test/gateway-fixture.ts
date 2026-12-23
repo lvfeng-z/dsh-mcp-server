@@ -9,7 +9,7 @@
  */
 
 import { createServer, type Server } from 'node:http';
-import { AddressInfo } from 'node:net';
+import { AddressInfo, createConnection } from 'node:net';
 import type { ModelCatalog, SettingsNamespaceView } from '../src/gateway/models.js';
 
 export interface FixtureConnectCall {
@@ -164,11 +164,22 @@ export class GatewayFixture {
 
   /** Start a server, capture its port, and free it again (for ECONNREFUSED tests). */
   static async deadPort(): Promise<number> {
-    const server = createServer();
-    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
-    const port = (server.address() as AddressInfo).port;
-    await new Promise<void>(resolve => server.close(() => resolve()));
-    return port;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const server = createServer();
+      await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+      const port = (server.address() as AddressInfo).port;
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      // A concurrent socket can snatch the freed ephemeral port before the
+      // caller connects, which would turn ECONNREFUSED into some other
+      // transport failure; only hand out ports that are verifiably refused.
+      const refused = await new Promise<boolean>(resolve => {
+        const probe = createConnection(port, '127.0.0.1');
+        probe.once('connect', () => { probe.destroy(); resolve(false); });
+        probe.once('error', error => { resolve((error as NodeJS.ErrnoException).code === 'ECONNREFUSED'); });
+      });
+      if (refused) return port;
+    }
+    throw new Error('Could not obtain a verifiably refused port for the ECONNREFUSED fixture');
   }
 
   close(): Promise<void> {
