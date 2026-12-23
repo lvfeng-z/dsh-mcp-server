@@ -2,13 +2,16 @@ import { mkdirSync, existsSync, readFileSync, readdirSync, rmSync } from 'node:f
 import { join } from 'node:path';
 import { directory, containsPath } from './config.js';
 import { atomicJson, sessionPattern, type AttachmentRequest, type AttachmentReceipt } from './workspace-sync.js';
+import { tokenFromLaunchUrl } from './gateway/token-file.js';
 
 type Workspace = { id: string; path: string; title: string; sessionIds: readonly string[]; attachSession(id: string): Promise<void> };
 type SessionSummary = { sessionId: string; blank: boolean };
+type WebEntryUrl = { label: string; url: string; open?: boolean };
 type Context = {
   workspaceRegistry: { resolveByPath(path: string): Promise<Workspace | undefined>; create(path: string): Promise<Workspace> };
   sessionPersistence: { list(): Promise<readonly { header: { id: string; cwd?: string } }[]> };
   sessionController: { list(request: Record<string, never>, signal: AbortSignal): Promise<{ items: SessionSummary[] }> };
+  on(event: 'webserver/entry-url', callback: (baseUrl: string, entries: WebEntryUrl[]) => void): void;
   emit(event: 'api-session/added', summary: SessionSummary): void;
   effect(callback: () => () => void): void;
 };
@@ -20,9 +23,26 @@ export function apply(ctx: Context, config: Config) {
   const roots = config.allowedRoots.map(directory);
   const requests = join(config.queueDir, 'requests');
   const receipts = join(config.queueDir, 'receipts');
+  const hostFile = join(config.queueDir, 'web-host.json');
   mkdirSync(requests, { recursive: true });
   mkdirSync(receipts, { recursive: true });
-  atomicJson(join(config.queueDir, 'web-host.json'), { pid: process.pid, loaded_at: new Date().toISOString() });
+  // The launch ticket is rewritten by every mount so a dead instance's token never survives it.
+  try {
+    atomicJson(hostFile, { pid: process.pid, loaded_at: new Date().toISOString() }, { restrictAcl: true });
+  } catch (error) { console.error('DSH MCP workspace synchronization:', error); }
+  // `webserver/entry-url` fires once after every plugin has loaded and only when the Web publishes its
+  // URL (printUrl or browser handoff; without one, the file keeps its pid-only shape and the gateway
+  // falls back to the manual token_file). Listeners run synchronously, so the tokenized entry pushed by
+  // the built-in authentication plugin is read one microtask after the emit completes.
+  ctx.on('webserver/entry-url', (_baseUrl, entries) => {
+    queueMicrotask(() => {
+      const published = entries.map(entry => ({ entry, token: tokenFromLaunchUrl(entry.url) })).find(item => item.token !== undefined);
+      if (published?.token === undefined) return;
+      try {
+        atomicJson(hostFile, { pid: process.pid, url: published.entry.url, token: published.token, loaded_at: new Date().toISOString() }, { restrictAcl: true });
+      } catch (error) { console.error('DSH MCP workspace synchronization:', error); }
+    });
+  });
   let running = false;
   let stopped = false;
 
