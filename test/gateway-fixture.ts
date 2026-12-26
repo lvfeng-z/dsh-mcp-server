@@ -403,7 +403,7 @@ export class GatewayFixture {
       }
       await sleep(pace);
       if (session.abortedByCancel) return;
-      this.emit(session, 'assistant/message', { text: script.finalText ?? 'DONE' });
+      this.emit(session, 'assistant/message', { message: { content: [{ type: 'text', text: script.finalText ?? 'DONE' }] } });
       session.changeCounter += 1;
       await sleep(pace);
       if (session.abortedByCancel) return;
@@ -432,7 +432,7 @@ export class GatewayFixture {
         }
         const records = this.recordsAfter(session, afterSeq);
         if (records.length > 0) {
-          return { ok: true, value: { reason: 'idle', state: this.lifecycleState(session), output: { records, truncated: false } } };
+          return { ok: true, value: { reason: 'idle', state: this.lifecycleState(session), output: { records: records.filter(event => event.type === 'assistant/message').reverse().map(event => ({ type: 'event', event })), truncated: false } } };
         }
         await sleep(15);
       }
@@ -454,7 +454,7 @@ export class GatewayFixture {
     return {
       ok: true,
       value: {
-        records: page,
+        records: page.map(event => ({ type: 'event', event })),
         hasMore: eligible.length > page.length,
         cursor: page.length > 0 ? page[page.length - 1].seq : lo,
       },

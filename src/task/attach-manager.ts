@@ -71,6 +71,11 @@ function extractReasonKind(record: SessionHistoryRecord): string | undefined {
 
 function extractMessageText(record: SessionHistoryRecord): string | undefined {
   const data = record.data as { text?: unknown; content?: unknown } | undefined;
+  const blocks = (record.data as { message?: { content?: unknown } } | undefined)?.message?.content;
+  if (Array.isArray(blocks)) {
+    const texts = blocks.filter(block => block.type === 'text' && typeof block.text === 'string');
+    if (texts.length) return texts.map(block => block.text).join('');
+  }
   if (typeof data?.text === 'string') return data.text;
   if (typeof data?.content === 'string') return data.content;
   return undefined;
@@ -377,6 +382,7 @@ export class AttachTaskManager {
       const state = await this.client.state({ sessionId });
       this.absorbState(run, state);
       pending = [...state.pendingInput];
+      if (!state.running) await this.events(sessionId, run.run_id, run.start_cursor);
     }
     return {
       ...this.snapshot(run),
@@ -412,6 +418,7 @@ export class AttachTaskManager {
     return {
       session_id: sessionId,
       ...(runId !== undefined ? { run_id: runId } : {}),
+      ...this.snapshot(run),
       events: page.map(record => ({ seq: record.seq, type: record.type, data: record.data })),
       next_cursor: page.length > 0 ? page[page.length - 1].seq : cursor,
       has_more: afterCursor.length > limit,
@@ -430,7 +437,8 @@ export class AttachTaskManager {
       const budget = Math.max(1_000, Math.min(25_000, deadline - Date.now()) - 1_500);
       const outcome = await this.client.wait({ sessionId: run.session_id, timeoutMs: budget, afterSeq: this.absorbedSeq.get(run.run_id) ?? run.start_cursor });
       if (outcome.kind === 'wire-timeout') break;
-      this.absorbRecords(run, outcome.value.output.records);
+      // Web wait omits turn/end. Read the ordered history before advancing the cursor.
+      await this.events(run.session_id, run.run_id, run.start_cursor);
       this.absorbState(run, outcome.value.state);
       if (!startedAwaiting && run.state === 'awaiting_user') break;
     }
@@ -476,7 +484,8 @@ export class AttachTaskManager {
     while (!isTerminalState(run.state) && Date.now() < deadline) {
       const outcome = await this.client.wait({ sessionId, timeoutMs: 1_000, afterSeq: this.absorbedSeq.get(run.run_id) ?? run.start_cursor });
       if (outcome.kind === 'wire-timeout') continue;
-      this.absorbRecords(run, outcome.value.output.records);
+      // Web wait omits turn/end. Read the ordered history before advancing the cursor.
+      await this.events(run.session_id, run.run_id, run.start_cursor);
       this.absorbState(run, outcome.value.state);
     }
     if (!isTerminalState(run.state)) {
@@ -569,6 +578,7 @@ export class AttachTaskManager {
     let changed = false;
     let maxSeq = this.absorbedSeq.get(run.run_id) ?? run.start_cursor;
     for (const record of records) {
+      if (run.end_cursor !== undefined && record.seq > run.end_cursor) break;
       if (record.seq <= maxSeq) continue;
       maxSeq = record.seq;
       if (record.seq <= run.start_cursor) continue;

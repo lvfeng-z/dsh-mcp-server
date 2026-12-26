@@ -79,7 +79,7 @@ writeFileSync(configPath, JSON.stringify({
   dsh_home: join(root, 'dsh-home'),
   state_dir: stateDir,
   mode: 'attach',
-  gateway: { base_url: fixture.baseUrl, token_file: tokenFile },
+  gateway: { base_url: fixture.baseUrl, host_file: join(root, 'web-host.json'), token_file: tokenFile },
   allowed_workspaces: [workspace],
   profiles: { default: { permission_mode: 'workspace-write' } },
 }), 'utf8');

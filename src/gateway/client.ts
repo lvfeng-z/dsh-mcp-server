@@ -83,6 +83,14 @@ export interface SessionHistoryRecord {
   readonly seq: number;
   readonly [field: string]: unknown;
 }
+function historyRecords(records: readonly SessionHistoryRecord[]): SessionHistoryRecord[] {
+  return records.map(record => {
+    const event = record.type === 'event' ? record.event as SessionHistoryRecord : record;
+    if (!Number.isSafeInteger(event?.seq)) throw new Error('Invalid session history sequence');
+    return event;
+  });
+}
+
 export interface SessionWaitValue {
   readonly reason: 'idle' | 'input-required' | 'timeout';
   readonly state: SessionState;
@@ -306,13 +314,20 @@ export class GatewayClient {
 
   async wait(request: SessionWaitRequest): Promise<WaitResult> {
     const result = await this.call<SessionWaitValue>('session/wait', { request });
-    if (result.ok) return { kind: 'value', value: result.value };
+    if (result.ok) {
+      const { output } = result.value;
+      return { kind: 'value', value: {
+        ...result.value,
+        output: { ...output, records: historyRecords(output.records).reverse() },
+      } };
+    }
     if (result.error.code === 'session/wait-timeout') return { kind: 'wire-timeout' };
     throw gatewayErrorFromRemote(result.error);
   }
 
   async events(request: SessionEventsRequest): Promise<SessionEventsPage> {
-    return this.value('session/events', { request }, 'session/events');
+    const page = await this.value<SessionEventsPage>('session/events', { request }, 'session/events');
+    return { ...page, records: historyRecords(page.records) };
   }
 
   async cancel(request: SessionCancelRequest): Promise<SessionCancelValue> {
