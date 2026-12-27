@@ -41,6 +41,8 @@ export type GatewayConfig = { base_url: string; host_file?: string; token_file?:
 const configSchema = z.object({
   dsh_home: z.string().min(1),
   state_dir: z.string().min(1).optional(),
+  // A callback can start a privileged desktop turn. Never send it to a remote host.
+  codex_wake_url: z.string().regex(/^ws:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/).refine(s => Number(s.split(':').at(-1)) <= 65535).optional(),
   /** Defaults to "attach": spawn stays reachable only when a config explicitly sets mode (plan §5.8). */
   mode: z.enum(['spawn', 'attach']).default('attach'),
   gateway: z.object({

@@ -133,3 +133,32 @@ npm run smoke -- --live --home <DSH_HOME> --provider <PROVIDER> --model <MODEL> 
 真实模型验证运行两轮简短提示词。第一轮生成持久会话并关闭运行时，第二轮由新的 SDK 实例恢复该会话。验证值为每次运行随机生成的字符串，两轮均须返回 `completed` 且包含同一验证值。
 
 可选的 Codex 真实模型端到端验收使用相同参数，例如 `npm run test:codex -- --live --home <DSH_HOME> --provider <PROVIDER> --model <MODEL> --patch <OVERLAY_PATH>`。它使用临时 Codex 配置及隔离工作区，通过 Codex 原生 MCP 调用接口实测 DSH 写入文件、查询事件和会话续接。
+
+## Codex 原会话通知（attach，默认关闭）
+
+[Windows 部署、登录自启和回滚](doc/client-setup.md)
+
+DSH Web 的 workspace/create 返回 workspace.workspaceId。新建会话必须使用这个 ID，且返回目录须与授权的物理目录一致；ID 为空或路径不符时拒绝建会话。已有会话不会迁移目录。
+
+### 启动与停止
+
+1. Codex 桌面端与监听器必须使用同一个受信任的本机 App Server。仅支持 ws://127.0.0.1:端口。确认桌面进程实际连接此端口。不要将控制服务暴露到外网。Windows 桌面 WebSocket 接入属实验功能。
+2. 在 attach 服务 JSON 顶层选择性设置 `"codex_wake_url": "ws://127.0.0.1:48763"`，为每个不同的 App Server 分配独立的 state_dir。重新加载 MCP。不要在任务中途换库、换端点或使用不同的临时线程配置。桌面端冷恢复会读取常规 MCP 配置。
+3. 构建后在工作目录用同一 Windows 用户另开一个进程。PowerShell 示例（变量中填入各自的绝对路径）：
+
+```powershell
+node dist/cli.js watch $codexExe --config $configPath
+```
+
+监听器和 serve 使用同一份配置、同一个 attach.sqlite。每个库仅运行一个独立监听器，建议交由本地进程管理器监督。Ctrl+C 停止，重启后从数据库继续。加 --once 仅执行一轮（可能只完成入队，需再执行以确认新轮次）。普通 MCP 进程和桌面轮次不必持续等待。本命令不创建 DSH 宿主，不启停 Codex 服务，也不注册开机任务。
+
+### 投递语义与排查
+
+- attach 下 dsh_start、dsh_send 从 SDK extra._meta.threadId 读取原线程，随 run_id 同事务登记，用户输入不得指定目标。只给可信本地 Codex 客户端启用。返回 wake=registered 代表已登记，并不表示监听进程在线。缺少 ID 返回 missing_thread_id，只能手动查。旧运行不追溯。每个后续 run 独立绑定；相同 request_id 跨线程重用会被拒绝。
+- 本地监听每三秒检查活跃运行。Web 记录 turn/end 后按状态通知完成、失败、取消或中断。遇到 pendingInput 时按问题事件序号去重，问题与审批仍由用户在 DSH Web 处理。已经解决且未送出的提醒可过期。终态无论最终文本写什么都通知，由原会话核对业务验收。连接中断先保留进度，在标准错误报告异常。
+- 队列按原线程串行。每条通知仅包含固定模板、状态、事件键及会话和运行编号。调用 codex queue --remote … --thread … --resume，忙碌会话等到空闲。Codex 自动开启新轮次会消耗模型额度。回投绝不代答审批。使用 dsh_status 时须指定 session_id 和 run_id。
+- 故障时先查 wake_routes 和 wake_outbox。pending 表示等待，sending 表示尚未确认 CLI 结果，accepted 表示已受理或轮次进行中，handled 表示在目标线程看见含事件标记的用户消息且该轮已完成，turn_failed 表示回投轮失败，obsolete 表示提醒已过期。handled 不代表项目验收通过，也不保证模型成功读取 DSH 结果。对 turn_failed 应人工核对，避免自动重复执行。
+- 重启先查询目标线程历史和排队消息。对发送结果不明的事件等待 60 秒，优先启动同一队列项。只有线程空闲、没有投递证据并复读历史仍未命中时才补投。禁止人工重复发送同一事件。SQLite 与 Codex 之间没有分布式事务；若服务重置、线程删除、历史与队列均丢失或不再保留事件标记，无法保证严格恰好一次。保留可追溯的 attach.sqlite，勿清空状态目录。
+- 验证：npm test，npm run test:attach。实机用同工作区两个独立持久线程、隔离 state_dir 和单独测试会话。核对 Web 的实际 cwd、各自的 thread_id、每个事件在目标历史中的唯一用户消息、turn_id、处理结果和对侧零命中。测试停机间结束，以及入队成功后、本地回执写入之前退出两种场景。
+
+[双会话实机记录与证据边界](doc/codex-wake-validation.md)

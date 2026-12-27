@@ -7,6 +7,9 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { WakeStore, type Delivery } from '../src/store/wake-store.js';
+import { notice } from '../src/codex-delivery.js';
+import { observe, deliver } from '../src/watch.js';
 import { DatabaseSync } from 'node:sqlite';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -124,6 +127,15 @@ async function awaitQuestion(fixture: GatewayFixture, sessionId: string): Promis
   throw new Error(`session ${sessionId} never reached awaiting_user`);
 }
 
+test('workspace without workspaceId must never start in the host fallback directory', async () => {
+  const h = await makeHarness();
+  try {
+    h.client.createWorkspace = async ({path}) => ({ workspace: { workspaceId: '', path }, created: false });
+    await rejectsCode(h.manager.start(h.workspace, 'invalid workspace'), 'workspace_id_missing');
+    assert.equal(h.fixture.lifecycleSessions.size, 0);
+  } finally { await h.close(); }
+});
+
 test('session titles follow the [mcp] + first-40 rule with newline folding (标准7)', () => {
   assert.equal(sessionTitle('Fix the bug'), '[mcp] Fix the bug');
   assert.equal(sessionTitle('实现功能A\n\n第二行\n第三行'), '[mcp] 实现功能A 第二行 第三行');
@@ -156,6 +168,9 @@ test('full chain: start → queued → running → awaiting_user → completed w
   try {
     h.fixture.scriptTurn({ question: true, finalText: 'TASK DONE' });
     const started = await h.manager.start(h.workspace, 'write the report');
+    const expected = h.fixture.workspaces.get(String(started.workspace));
+    assert.ok(expected);
+    assert.equal(h.fixture.lifecycleSessions.get(String(started.session_id))?.workspaceId, expected);
     assert.equal(started.state, 'queued');
     assert.equal(started.mode, 'attach');
     assert.equal(started.gui_url, h.fixture.baseUrl);
@@ -536,4 +551,166 @@ test('attach modules carry no child_process usage or spawn-path imports (标准9
       assert.ok(source.includes('readOnly: true'), 'legacy reader must open tasks.sqlite read-only');
     }
   }
+});
+
+test('watch binds two same-workspace threads, records decision and failure once, and reconciles a restart', async () => {
+  const h = await makeHarness();
+  const a = '11111111-1111-7111-8111-111111111111';
+  const b = '22222222-2222-7222-8222-222222222222';
+  let box = new WakeStore(h.attachDb);
+  try {
+    h.fixture.scriptTurn({question:true, finalText:'done A'});
+    const first = await h.manager.start(h.workspace, 'probe A','default','probe-a',undefined,a);
+    const sid = String(first.session_id);
+    await rejectsCode(h.manager.start(h.workspace,'probe A','default','probe-a',undefined,b),'request_conflict');
+    h.fixture.scriptTurn({reasonKind:'error'});
+    const second = await h.manager.start(h.workspace,'probe B','default','probe-b',undefined,b);
+    await h.manager.wait(String(first.run_id),8000);
+    await h.manager.wait(String(second.run_id),8000);
+    for (let i=0; i<2; i++) {
+      for (const id of box.active()) await observe(h.store,box,h.client,h.manager,id);
+    }
+    const [decision,failure] = box.pending();
+    assert.equal(box.pending().length,2);
+    assert.equal(decision.thread_id,a);
+    assert.equal(decision.kind,'awaiting_user');
+    assert.equal(failure.thread_id,b);
+    assert.equal(failure.kind,'failed');
+    const messages: string[] = [];
+    const target = {
+      read: async (id:string) => ({
+        id,status:{type:'idle'},turns:messages.map(t=>({id:'turn-1',status:'completed',items:[
+          {type:'userMessage',content:[{type:'text',text:t}]}
+        ]}))
+      }),
+      queue: async (event: Delivery) => { messages.push(notice(event)); },
+      queued: async () => undefined,
+      startQueued: async () => { throw Error('unexpected restart'); },
+    };
+    assert.ok(box.move(failure,'sending'));
+    messages.push(notice(failure)); // server accepted it, watcher died before local ack
+    box.close();
+    box = new WakeStore(h.attachDb);
+    await deliver(box,target,box.pending().find(x=>x.event_id===failure.event_id)!);
+    assert.equal(messages.length,1);
+    assert.deepEqual(box.pending().map(x=>x.event_id),[decision.event_id]);
+    await Promise.all([deliver(box,target,decision),deliver(box,target,decision)]);
+    assert.equal(messages.length,2);
+    assert.equal(box.pending()[0].phase,'accepted');
+    await deliver(box,target,box.pending()[0]);
+    assert.equal(box.pending().length,0);
+    assert.equal(h.fixture.answerQuestion(sid),true);
+    await h.manager.wait(String(first.run_id),8000);
+    await observe(h.store,box,h.client,h.manager,String(first.run_id));
+    const last = box.pending()[0];
+    assert.equal(last.thread_id,a);
+    assert.equal(last.kind,'completed');
+    assert.deepEqual(box.active(),[]);
+    assert.ok(box.move(last,'sending'));
+    await deliver(box,target,box.pending()[0],Date.now()+61000);
+    assert.equal(messages.length,3);
+    await deliver(box,target,box.pending()[0]);
+    assert.equal(box.pending().length,0);
+    assert.equal(messages.length,3);
+  } finally {box.close();await h.close();}
+});
+
+test('watch skips absent origins, keeps offline deliveries, and restarts queued messages by id', async () => {
+  const h = await makeHarness();
+  const box = new WakeStore(h.attachDb);
+  try {
+    h.fixture.scriptTurn({finalText:'no callback'});
+    const first = await h.manager.start(h.workspace, 'ordinary');
+    await h.manager.wait(String(first.run_id),8000);
+    assert.deepEqual(box.active(),[]);
+    const id = '33333333-3333-7333-8333-333333333333';
+    h.fixture.scriptTurn({finalText:'sent from a different thread'});
+    const next = await h.manager.send(String(first.session_id),'followup',undefined,undefined,id);
+    await h.manager.wait(String(next.run_id),8000);
+    await observe(h.store,box,h.client,h.manager,String(next.run_id));
+    const event = box.pending()[0];
+    assert.equal(event.thread_id,id);
+    assert.equal(event.run_id,next.run_id);
+    const starts: string[] = [];
+    const target = {
+      read: async (thread:string) => ({id:thread,status:{type:'idle'},turns:[]}),
+      queued: async () => 'queued-1',
+      queue: async () => { throw Error('must not enqueue a second copy'); },
+      startQueued: async (_:Delivery,item:string) => {starts.push(item);},
+    };
+    await assert.rejects(deliver(box,{...target,read:async()=>{throw Error('offline');}},event),/offline/);
+    assert.equal(box.pending()[0].phase,'pending');
+    await assert.rejects(deliver(box,{...target,read:async()=>target.read('wrong')},event),/wrong_thread/);
+    await deliver(box,{...target,read:async()=>({id,status:{type:'active'},turns:[]})},event);
+    assert.equal(box.pending()[0].phase,'pending');
+    await deliver(box,target,event);
+    await deliver(box,target,box.pending()[0]);
+    assert.deepEqual(starts,['queued-1']);
+    assert.equal(box.pending()[0].phase,'accepted');
+    const echo = {id,status:{type:'idle'},turns:[{id:'echo',status:'completed',items:[
+      {type:'agentMessage',content:[{type:'text',text:notice(event)}]}
+    ]}]};
+    await deliver(box,{...target,read:async()=>echo},box.pending()[0]);
+    assert.equal(box.pending().length,1);
+  } finally {box.close();await h.close();}
+});
+
+test('pending approval is deduplicated and an unanswered, undelivered reminder expires on cancellation', async () => {
+  const h = await makeHarness();
+  const box = new WakeStore(h.attachDb);
+  try {
+    h.fixture.scriptTurn({question:true});
+    const session = await h.manager.start(h.workspace,'pending approval','default',undefined,undefined,
+      '44444444-4444-7444-8444-444444444444');
+    const id=String(session.run_id);
+    await h.manager.wait(id,8000);
+    const state=h.client.state.bind(h.client);
+    h.client.state=async args=>({...await state(args),pendingInput:['approval']});
+    await observe(h.store,box,h.client,h.manager,id);
+    await observe(h.store,box,h.client,h.manager,id);
+    assert.deepEqual(box.pending().map(e=>e.kind),['awaiting_user']);
+    h.client.state=state;
+    await h.manager.cancel(String(session.session_id),id);
+    await observe(h.store,box,h.client,h.manager,id);
+    assert.deepEqual(box.pending().map(e=>e.kind),['cancelled']);
+  } finally {box.close();await h.close();}
+});
+
+test('workspace creation refuses a returned directory other than the requested workspace', async () => {
+  const h = await makeHarness();
+  try {
+    h.client.createWorkspace = async () => ({ workspace: { workspaceId:'foreign', path:h.root }, created:false });
+    await rejectsCode(h.manager.start(h.workspace,'foreign workspace'), 'workspace_path_mismatch');
+    assert.equal(h.fixture.lifecycleSessions.size,0);
+  } finally { await h.close(); }
+});
+
+test('offline restart distinguishes stale approvals from new ones and never forwards a DSH payload', async () => {
+  const h = await makeHarness();
+  const box = new WakeStore(h.attachDb);
+  try {
+    h.fixture.scriptTurn({question:true});
+    const started = await h.manager.start(h.workspace, 'probe','default',undefined,undefined,
+      '55555555-5555-7555-8555-555555555555');
+    const id = String(started.run_id);
+    const run = h.store.getRun(id)!;
+    const user = {...run,state:'awaiting_user' as const,result:'UNTRUSTED-TEXT'};
+    box.observe(user,9);
+    const stale = box.pending()[0];
+    box.observe(user,14);
+    assert.equal(box.pending().length,1);
+    const d = box.pending()[0];
+    assert.notEqual(d.event_id,stale.event_id);
+    assert.ok(!notice(d).includes('UNTRUSTED-TEXT'));
+    assert.equal(box.move(stale,'sending'),false);
+    const other = new WakeStore(h.attachDb);
+    try {
+      assert.ok(other.move(d,'sending'));
+      assert.ok(!box.move(d,'sending'));
+      const inflight = box.pending()[0];
+      assert.ok(other.move(inflight,'sending'));
+      assert.ok(!box.move(inflight,'sending'));
+    } finally { other.close(); }
+    await h.manager.cancel(String(started.session_id),id);
+  } finally {box.close();await h.close();}
 });

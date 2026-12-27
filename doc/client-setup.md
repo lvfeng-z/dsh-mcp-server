@@ -1,59 +1,94 @@
-# Codex 正式 MCP 接入
+# Windows 上将 DSH Web 接入 Codex
 
-## 本机配置
+使用普通用户 PowerShell，在仓库根目录执行。以下步骤用于首次安装。已有共享服务时先检查现有登录任务和端口，避免重复注册。升级前备份原配置、用户环境变量、任务定义及状态库。保留同一 state_dir 和持久线程。
 
-| 项目 | 当前设置 |
-| --- | --- |
-| 工程目录 | `E:\code\lvfeng\dsh-mcp-server` |
-| Node.js 入口 | `D:\ProgramFile\nvm\.nodejs\node.exe` |
-| MCP 注册名称 | `dsh` |
-| 服务配置 | `C:\Users\Adminstrator\.dsh-mcp-server\config.json` |
-| 模型配置 overlay | `C:\Users\Adminstrator\.dsh-mcp-server\model.patch.yml` |
-| DSH_HOME | `C:\Users\Adminstrator\.dsh` |
-| 授权工作区 | `E:\code\lvfeng` 下的项目 |
-| 本地持久状态 | `C:\Users\Adminstrator\.dsh-mcp-server\state\tasks.sqlite` |
-| Web 工作区同步插件 | `dsh-mcp-web-workspace-sync`，配置于 `C:\Users\Adminstrator\.dsh\profiles\web\cordis.patch.yml` |
-| 工作区归属请求及回执 | `C:\Users\Adminstrator\.dsh\mcp-workspace-sync` |
+## 接入 MCP
 
-正式用户配置存放在用户主目录，凭据由 DSH 原有凭据机制管理。`model.patch.yml` 复用 Web profile 中的 GLM 和 ide-newapi/deepseek-v4-flash 路由及凭据引用，未复制 API key。项目自定义 MCP 和 hooks 应根据实际项目的执行需要单独配置并验证。本机 LibrarySquirrel 的 `coding` profile 在 `~/.dsh/profiles/sdk-preset/cordis.patch.yml` 中配置子代理模型选择、SQLite MCP 及 SDK hooks 桥接；兼容设置及维护入口见该项目环境仓的 AGENTS.md。
-
-| 执行配置 | DSH profile | provider / model | 权限 |
-| --- | --- | --- | --- |
-| `default` | `sdk` | `zhipu-glm / glm-5.3-flash` | workspace-write |
-| `coding` | `sdk-preset`（随附 standard preset） | `zhipu-glm / glm-5.3-flash` | workspace-write |
-
-两个配置均使用当前默认 Node.js 对应的 DSH。按用户本机习惯更新 DSH 和 SDK 依赖时停稳 daemon 后再重启。
-
-## 注册和检查
-
-正式注册已通过 `codex mcp add` 完成。以下命令可用于复核或在需要重新注册时执行。
+准备 Node.js ≥ 26.13.1、可用的 DSH Web 和安装了 OpenAI.Codex 的 Windows 用户。先独立启动 Web，例如 `dsh --profile web --host 127.0.0.1 --port 3080 --no-open`。登录任务只负责 Codex App Server 和监听器。
 
 ```powershell
-codex mcp get dsh
-codex mcp add dsh -- 'D:\ProgramFile\nvm\.nodejs\node.exe' 'E:\code\lvfeng\dsh-mcp-server\dist\cli.js' serve --stdio --config 'C:\Users\Adminstrator\.dsh-mcp-server\config.json'
+npm ci
+npm run build
+$node = (Get-Command node.exe).Source
+$entry = (Resolve-Path dist/cli.js).Path
+$scriptPath = (Resolve-Path scripts/codex-bridge.ps1).Path
+$cfg = Join-Path $env:USERPROFILE '.dsh-mcp-server\config.json'
+$bridge = Join-Path (Split-Path $cfg) 'codex-bridge'
 ```
 
-常驻服务管理命令（无需发起模型调用）：
+创建配置目录和上述 JSON 文件，按实际用户和工作区替换路径。已有配置仅合并必要字段，保留认证、模型及状态目录。需要认证时按 Web 实例设置 gateway.token_file 或 host_file。仅连接可信本机客户端，能访问 WebSocket 的进程可以操作会话。
+
+```json
+{
+  "mode": "attach",
+  "dsh_home": "C:/Users/USER/.dsh",
+  "gateway": {"base_url": "http://127.0.0.1:3080"},
+  "allowed_workspaces": ["D:/code/project"],
+  "profiles": {"default": {"permission_mode": "workspace-write"}},
+  "codex_wake_url": "ws://127.0.0.1:48763"
+}
+```
+
+在能调用 Codex CLI 的终端注册一次。已有 dsh 条目时核对其启动参数，确保 serve 和 watch 指向同一配置、同一 attach.sqlite。预检只解析路径和地址。
 
 ```powershell
-Set-Location E:\code\lvfeng\dsh-mcp-server
-node dist/cli.js daemon status --config 'C:\Users\Adminstrator\.dsh-mcp-server\config.json'
-node dist/cli.js daemon stop --config 'C:\Users\Adminstrator\.dsh-mcp-server\config.json'
-node dist/cli.js daemon start --config 'C:\Users\Adminstrator\.dsh-mcp-server\config.json'
+$cli = Join-Path (Get-AppxPackage OpenAI.Codex | Select-Object -First 1).InstallLocation 'app\resources\codex.exe'
+& $cli mcp add dsh -- $node $entry serve --stdio --config $cfg
+powershell.exe -NoProfile -File $scriptPath -NodeExe $node -ConfigPath $cfg -CheckOnly
+& $cli queue --help
 ```
 
-先在独立 Windows 用户终端运行 `daemon start`。Codex 中的 MCP 接入进程仅连接已有 daemon，避免连接刷新时 Windows Job Object 清理任务进程。新建 Codex 会话后可发现 `mcp__dsh__*` 工具。不同 MCP 客户端指向相同配置文件，即可共用此 daemon 的会话与任务索引。
+确认 CLI 支持 queue 的 --remote、--thread 和 --resume。只需手动查询时省略 codex_wake_url 和以下自启步骤。旧 spawn 模式见 [README](../README.md)。
 
-## 当前验收状态
+## 登录自启与桌面连接
 
-在已注册的全局 Codex 配置上执行以下不调用模型的探针：
+完全退出桌面端，保留同一 PowerShell。确认端口空闲、目录中没有 pause 文件。脚本依赖仓库相对位置，移动仓库后更新任务和 MCP 路径。
 
 ```powershell
-node scripts/verify-codex-config.mjs 'E:\code\lvfeng\dsh-mcp-server'
+$name = 'DSH-Codex-Bridge'
+$user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$argsText = '-NoProfile -NonInteractive -WindowStyle Hidden -File "{0}" -NodeExe "{1}" -ConfigPath "{2}"' -f $scriptPath,$node,$cfg
+$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $argsText
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger -Principal $principal -Settings $settings -ErrorAction Stop
+Start-ScheduledTask -TaskName $name
 ```
 
-本机已通过正式注册、daemon 启动、实际 Codex app-server 发现 11 个工具、`dsh_runtime_info` 检查两个执行配置、`dsh_list` 查询及 DSH profile 组合配置检查。
+等待约十秒。检查 live.json 中的 server PID 与监听者一致，watcher PID 存活，地址仅绑定 127.0.0.1。端口冲突时脚本会等待，查看 service.log、server.err 和 watch.err。每个状态库只启动一个 watch。
 
-Web 工作区同步插件已经加入正式 Web profile，并在原运行中的 Web 主机完成热加载。`npm run test:workspace` 在独立 DSH_HOME 中验证实际 Web 工作区控制器、任务完整结束后的会话列表新增事件、离线请求恢复和工作区复用，全程使用本地模拟模型。
+```powershell
+$url = (Get-Content $cfg -Raw -Encoding UTF8 | ConvertFrom-Json).codex_wake_url
+$live = Get-Content (Join-Path $bridge 'live.json') -Raw | ConvertFrom-Json
+Get-Process -Id $live.server,$live.watcher
+Get-NetTCPConnection -LocalPort ([uri]$url).Port -State Listen -OwningProcess $live.server
+```
 
-2026-12-23 恢复真实模型协作核验。在 LibrarySquirrel 开发环境仓的独立合成夹具上，Codex 通过 MCP 发起 coding 会话，验证项目技能加载、默认及指定模型子代理、workflow 模型路由、SQLite 只读查询、原生问答转发、连续两阶段文件实施、状态与事件查询、会话关闭和恢复、向原会话发送修订意见，并核查实际文件。真实业务方案的完整实施与验收仍需实际任务验证。
+确认通过后记录原用户变量值，执行以下命令，再从开始菜单打开 Codex。若桌面未继承新变量，注销后重新登录。
+
+```powershell
+[Environment]::SetEnvironmentVariable('CODEX_APP_SERVER_WS_URL',$url,'User')
+Get-NetTCPConnection -LocalPort ([uri]$url).Port -State Established
+```
+
+## 验收与恢复
+
+确认桌面接入后调用 dsh_runtime_info 核对 attach。在同工作区两个独立会话分别发起无副作用测试，检查 wake=registered。保持目标会话在后台，核对完成、失败和待决策提醒各自只到发起线程。审批在 Web 处理。回投会消耗模型额度。
+
+重启桌面和共享服务后，按原 session_id 和 run_id 调用 dsh_status，核对工作区、状态和结果，并查历史中每个事件键仅出现一次。详见[验证记录](codex-wake-validation.md)。服务启动时若 Web 尚未就绪，先恢复 Web 并检查 watch.err。升级前暂停服务，重新构建后移除 pause 并启动任务。
+
+## 停用与回滚
+
+完全退出桌面端。在上述 PowerShell 中执行以下命令，等 service.log 出现 stopped，并确认端口释放。pause 会停止脚本管理的两个子进程。
+
+```powershell
+New-Item -ItemType File -Path (Join-Path $bridge 'pause') -Force
+```
+
+确认停止后执行以下命令。若原用户变量有值，把 $null 换成原值。恢复原 MCP 配置及注册方式，保留 SQLite 回执，再从开始菜单打开桌面端。重新部署前移除本次创建的 pause 文件。
+
+```powershell
+Unregister-ScheduledTask -TaskName $name -Confirm:$false
+[Environment]::SetEnvironmentVariable('CODEX_APP_SERVER_WS_URL',$null,'User')
+```

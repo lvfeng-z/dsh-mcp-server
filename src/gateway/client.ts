@@ -150,7 +150,7 @@ export interface WorkspaceCreateRequest {
   readonly path: string;
 }
 export interface WorkspaceCreateValue {
-  readonly workspace: { readonly id: string; readonly path: string; readonly [field: string]: unknown };
+  readonly workspace: { readonly workspaceId: string; readonly path: string; readonly [field: string]: unknown };
   readonly created: boolean;
 }
 

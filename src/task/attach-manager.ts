@@ -107,11 +107,11 @@ export class AttachTaskManager {
   private legacy?: LegacyTaskReader;
   private legacyFailed = false;
 
-  constructor(readonly config: ServiceConfig, private readonly client: GatewayClient, private readonly store: AttachStore) {
+  constructor(readonly config: ServiceConfig, private readonly client: GatewayClient, private readonly store: AttachStore, watching = false) {
     this.switcher = new ModelSwitchCoordinator(client, store);
-    for (const record of store.loadSessions()) this.sessions.set(record.session_id, record);
-    for (const record of store.loadRuns()) this.registerRun(record);
-    for (const request of store.loadRequests()) this.requestByRun.set(request.run_id, request.request_id);
+    for (const record of store.loadSessions(watching)) this.sessions.set(record.session_id, record);
+    for (const record of store.loadRuns(watching)) this.registerRun(record);
+    if (!watching) for (const request of store.loadRequests()) this.requestByRun.set(request.run_id, request.request_id);
   }
 
   private registerRun(record: AttachRunRecord): Run {
@@ -174,16 +174,26 @@ export class AttachTaskManager {
     if (run === undefined) throw new GatewayError('run_missing', `Unknown run: ${runId}`, { run_id: runId });
     this.authorize(run.session.workspace);
     if (sessionId !== undefined && run.session_id !== sessionId) throw new GatewayError('run_missing', `Run ${runId} does not belong to session ${sessionId}`, { run_id: runId, session_id: sessionId });
+    return this.refreshTerminal(run);
+  }
+
+  // A watcher or a second stdio client can have observed turn/end in the meantime.
+  private refreshTerminal(run: Run): Run {
+    if (!isTerminalState(run.state)) {
+      const persisted = this.store.getRun(run.run_id);
+      if (persisted && isTerminalState(persisted.state)) Object.assign(run, persisted);
+    }
     return run;
   }
 
   private activeRun(sessionId: string): Run | undefined {
-    return this.runsBySession.get(sessionId)?.find(run => !isTerminalState(run.state) && run.state !== 'cancelling');
+    return this.runsBySession.get(sessionId)?.find(run => !isTerminalState(this.refreshTerminal(run).state) && run.state !== 'cancelling');
   }
 
   private lastRun(sessionId: string): Run | undefined {
     const list = this.runsBySession.get(sessionId);
-    return list?.at(-1);
+    const last = list?.at(-1);
+    return last && this.refreshTerminal(last);
   }
 
   private findDuplicate(requestId: string | undefined, signature: string, lookup: (runId: string) => Run | undefined): Run | undefined {
@@ -207,6 +217,7 @@ export class AttachTaskManager {
       session_id: run.session_id,
       run_id: run.run_id,
       mode: 'attach',
+      ...(this.config.codex_wake_url ? { wake: this.store.originFor(run.run_id) ? 'registered' : 'missing_thread_id' } : {}),
       state: run.state,
       workspace: run.session.workspace,
       execution_profile: run.session.profile_name,
@@ -284,10 +295,11 @@ export class AttachTaskManager {
     profileName = 'default',
     requestId?: string,
     model?: { provider?: string; model?: string },
+    originThread?: string,
   ): Promise<Record<string, unknown>> {
     const workspace = this.workspace(workspacePath);
     const profile = this.profile(profileName);
-    const signature = digest(['start', workspace, task, profileName, model?.provider ?? '', model?.model ?? '']);
+    const signature = digest(['start', workspace, task, profileName, model?.provider ?? '', model?.model ?? '', ...(originThread ? [originThread] : [])]);
     const duplicate = this.findDuplicate(requestId, signature, runId => this.runs.get(runId));
     if (duplicate !== undefined) return this.snapshot(duplicate);
     if (/^\s*\//.test(task)) throw new GatewayError('task_rejected', 'Submit task text; native slash commands are managed by the server', {});
@@ -295,8 +307,15 @@ export class AttachTaskManager {
     await this.recoverPendingModelSwitches();
     if (target !== undefined) await this.switcher.checkTarget(target);
     const registered = await this.client.createWorkspace({ path: workspace });
+    const workspaceId = registered.workspace?.workspaceId;
+    if (typeof workspaceId !== 'string' || !workspaceId.trim()) {
+      throw new GatewayError('workspace_id_missing', 'workspace/create did not return workspace.workspaceId; refusing to use the host default directory', {});
+    }
+    if (typeof registered.workspace.path !== 'string' || directory(registered.workspace.path) !== workspace) {
+      throw new GatewayError('workspace_path_mismatch', 'Registered workspace does not match the authorized directory', {});
+    }
     const created = await this.client.createSession({
-      workspaceId: registered.workspace.id,
+      workspaceId,
       ...(profile.agent_preset !== undefined ? { agentPreset: profile.agent_preset } : {}),
     });
     const sessionId = created.sessionId;
@@ -320,7 +339,7 @@ export class AttachTaskManager {
     };
     const finalRequestId = requestId ?? id('req');
     await this.client.prompt({ requestId: finalRequestId, sessionId, mode: 'queue', content: [{ type: 'text', text: task }] });
-    const stored: AttachRunRecord = { ...run, updated_at: now() };
+    const stored: AttachRunRecord = { ...run, origin_thread: originThread, updated_at: now() };
     const requestRecord = { request_id: finalRequestId, signature, run_id: runId };
     this.store.recordRun(stored, requestRecord);
     try { await this.client.renameSession({ sessionId, title: sessionTitle(task) }); }
@@ -334,10 +353,10 @@ export class AttachTaskManager {
     return this.snapshot(run);
   }
 
-  async send(sessionId: string, message: string, requestId?: string, model?: { provider?: string; model?: string }): Promise<Record<string, unknown>> {
+  async send(sessionId: string, message: string, requestId?: string, model?: { provider?: string; model?: string }, originThread?: string): Promise<Record<string, unknown>> {
     const session = this.requireSession(sessionId);
     const profile = this.profile(session.profile_name);
-    const signature = digest(['send', sessionId, message, model?.provider ?? '', model?.model ?? '']);
+    const signature = digest(['send', sessionId, message, model?.provider ?? '', model?.model ?? '', ...(originThread ? [originThread] : [])]);
     const duplicate = this.findDuplicate(requestId, signature, runId => this.runs.get(runId));
     if (duplicate !== undefined) return this.snapshot(duplicate);
     if (/^\s*\//.test(message)) throw new GatewayError('task_rejected', 'Submit task text; native slash commands are managed by the server', {});
@@ -345,7 +364,7 @@ export class AttachTaskManager {
     await this.recoverPendingModelSwitches();
     if (target !== undefined) await this.switcher.checkTarget(target);
     const state = await this.client.state({ sessionId });
-    if (state.running || (state.queue?.length ?? 0) > 0) {
+    if (state.running || (state.queue?.length ?? 0) > 0 || state.pendingInput.length > 0) {
       throw new GatewayError('busy', `Session busy: ${sessionId}`, { session_id: sessionId });
     }
     const runId = id('run');
@@ -360,7 +379,7 @@ export class AttachTaskManager {
     }
     const finalRequestId = requestId ?? id('req');
     await this.client.prompt({ requestId: finalRequestId, sessionId, mode: 'queue', content: [{ type: 'text', text: message }] });
-    const stored: AttachRunRecord = { ...run, updated_at: now() };
+    const stored: AttachRunRecord = { ...run, origin_thread: originThread, updated_at: now() };
     const requestRecord = { request_id: finalRequestId, signature, run_id: runId };
     this.store.recordRun(stored, requestRecord);
     this.requests.set(finalRequestId, { signature, run });

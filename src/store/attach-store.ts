@@ -37,6 +37,7 @@ export interface AttachRunRecord {
   readonly run_id: string;
   readonly session_id: string;
   readonly start_cursor: number;
+  readonly origin_thread?: string;
   state: AttachRunState;
   end_cursor?: number;
   finish_reason?: string;
@@ -103,6 +104,16 @@ export class AttachStore {
           request_id TEXT PRIMARY KEY, signature TEXT NOT NULL, run_id TEXT NOT NULL REFERENCES runs(run_id)
         );
         CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS wake_routes (
+          run_id TEXT PRIMARY KEY REFERENCES runs(run_id), thread_id TEXT NOT NULL,
+          done INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS wake_outbox (
+          event_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES wake_routes(run_id),
+          kind TEXT NOT NULL, phase TEXT NOT NULL DEFAULT 'pending',
+          turn_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS wake_pending ON wake_outbox(phase,created_at);
         `);
         this.db.exec('PRAGMA user_version=1');
       });
@@ -115,16 +126,26 @@ export class AttachStore {
     catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
 
-  loadSessions(): AttachSessionRecord[] {
-    return this.db.prepare('SELECT * FROM sessions ORDER BY rowid').all().map(row => ({
+  loadSessions(watching = false): AttachSessionRecord[] {
+    const query = watching
+      ? 'SELECT * FROM sessions WHERE session_id IN (SELECT session_id FROM runs JOIN wake_routes USING(run_id) WHERE done=0)'
+      : 'SELECT * FROM sessions ORDER BY rowid';
+    return this.db.prepare(query).all().map(row => ({
       session_id: String(row.session_id), workspace: String(row.workspace), profile_name: String(row.profile_name),
       permission_mode: String(row.permission_mode), agent_preset: row.agent_preset == null ? undefined : String(row.agent_preset),
       created_at: String(row.created_at), closed: Boolean(row.closed),
     }));
   }
 
-  loadRuns(): AttachRunRecord[] {
-    return this.db.prepare('SELECT * FROM runs ORDER BY rowid').all().map(row => this.runFromRow(row));
+  originFor(runId: string): string | undefined {
+    return this.db.prepare('SELECT thread_id FROM wake_routes WHERE run_id=?').get(runId)?.thread_id as string | undefined;
+  }
+
+  loadRuns(watching = false): AttachRunRecord[] {
+    const query = watching
+      ? 'SELECT runs.* FROM runs JOIN wake_routes USING(run_id) WHERE done=0 ORDER BY runs.rowid'
+      : 'SELECT * FROM runs ORDER BY rowid';
+    return this.db.prepare(query).all().map(row => this.runFromRow(row));
   }
 
   private runFromRow(row: Record<string, unknown>): AttachRunRecord {
@@ -171,13 +192,14 @@ export class AttachStore {
       this.db.prepare('INSERT INTO runs (run_id,session_id,request_id,state,start_cursor,end_cursor,finish_reason,model,result,error,started_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')
         .run(run.run_id, run.session_id, nullable(request?.request_id), run.state, run.start_cursor, run.end_cursor == null ? null : run.end_cursor,
           nullable(run.finish_reason), nullable(run.model), nullable(run.result), nullable(run.error), run.started_at, run.updated_at);
+      if (run.origin_thread) this.db.prepare('INSERT INTO wake_routes(run_id,thread_id) VALUES (?,?)').run(run.run_id, run.origin_thread);
       if (request) this.db.prepare('INSERT INTO requests (request_id,signature,run_id) VALUES (?,?,?)').run(request.request_id, request.signature, request.run_id);
     });
   }
 
   updateRun(run: AttachRunRecord): void {
     this.transaction(() => {
-      this.db.prepare('UPDATE runs SET state=?,end_cursor=?,finish_reason=?,model=?,result=?,error=?,updated_at=? WHERE run_id=?')
+      this.db.prepare('UPDATE runs SET state=?,end_cursor=?,finish_reason=?,model=?,result=?,error=?,updated_at=? WHERE run_id=? AND end_cursor IS NULL')
         .run(run.state, run.end_cursor == null ? null : run.end_cursor, nullable(run.finish_reason), nullable(run.model), nullable(run.result), nullable(run.error), run.updated_at, run.run_id);
     });
   }

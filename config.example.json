@@ -1,19 +1,8 @@
 {
-  "dsh_home": "C:/Users/Adminstrator/.dsh",
   "mode": "attach",
-  "gateway": {
-    "base_url": "http://127.0.0.1:3080",
-    "host_file": "C:/Users/Adminstrator/.dsh/mcp-workspace-sync/web-host.json"
-  },
-  "allowed_workspaces": [
-    "."
-  ],
-  "profiles": {
-    "default": {
-      "provider": "zhipu-glm",
-      "model": "glm-5.3-flash",
-      "permission_mode": "workspace-write",
-      "agent_preset": "standard"
-    }
-  }
+  "dsh_home": "C:/Users/USER/.dsh",
+  "gateway": {"base_url": "http://127.0.0.1:3080"},
+  "allowed_workspaces": ["D:/code/project"],
+  "profiles": {"default": {"permission_mode": "workspace-write"}},
+  "codex_wake_url": "ws://127.0.0.1:48763"
 }

@@ -61,9 +61,12 @@ function gatewayErrorResult(error: unknown): CallToolResult | undefined {
 export function createAttachMcpServer(tasks: AttachTaskManager) {
   const server = new McpServer({ name: 'dsh-mcp-server', version: '0.1.0' });
   const readOnly = { readOnlyHint: true };
-  const call = (handler: (args: Record<string, unknown>) => Record<string, unknown> | Promise<Record<string, unknown>>) =>
-    async (args: Record<string, unknown>): Promise<CallToolResult> => {
-      try { return result(await handler(args)); }
+  const call = (handler: (args: Record<string, unknown>, origin?: string) => Record<string, unknown> | Promise<Record<string, unknown>>) =>
+    async (args: Record<string, unknown>, extra?: { _meta?: Record<string, unknown> }): Promise<CallToolResult> => {
+      const thread = extra?._meta?.threadId;
+      const origin = tasks.config.codex_wake_url && typeof thread === 'string' &&
+        /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(thread) ? thread : undefined;
+      try { return result(await handler(args, origin)); }
       catch (error) {
         const mapped = gatewayErrorResult(error);
         if (mapped !== undefined) return mapped;
@@ -78,9 +81,9 @@ export function createAttachMcpServer(tasks: AttachTaskManager) {
   server.registerTool('dsh_runtime_info', { description: 'Report attach-mode facts: Web gateway connectivity, host pid, available models and configured execution profiles.', annotations: readOnly, inputSchema: { workspace: text.optional(), execution_profile: id.optional() } },
     call(args => tasks.runtimeInfo(args.workspace as string | undefined, args.execution_profile as string | undefined)));
   server.registerTool('dsh_start', { description: 'Delegate a task to the Web DSH instance in an authorized workspace; optionally pin provider/model for this task (the Web default is restored afterwards). Returns session_id and run_id with state queued.', inputSchema: { workspace: text, task: text, execution_profile: id.optional(), request_id: id.optional(), provider: id.optional(), model: id.optional() } },
-    call(args => tasks.start(args.workspace as string, args.task as string, args.execution_profile as string | undefined, args.request_id as string | undefined, modelArgs(args))));
+    call((args, origin) => tasks.start(args.workspace as string, args.task as string, args.execution_profile as string | undefined, args.request_id as string | undefined, modelArgs(args), origin)));
   server.registerTool('dsh_send', { description: 'Send a follow-up task to an existing attach session; optionally pin provider/model for this turn (the Web default is restored afterwards). Monitor the returned run_id.', inputSchema: { session_id: id, message: text, request_id: id.optional(), provider: id.optional(), model: id.optional() } },
-    call(args => tasks.send(args.session_id as string, args.message as string, args.request_id as string | undefined, modelArgs(args))));
+    call((args, origin) => tasks.send(args.session_id as string, args.message as string, args.request_id as string | undefined, modelArgs(args), origin)));
   server.registerTool('dsh_status', { description: 'Query task status against the gateway, including pending questions (answer them in the Web GUI), the actual model, and the final answer.', annotations: readOnly, inputSchema: { session_id: id, run_id: id.optional() } },
     call(args => tasks.status(args.session_id as string, args.run_id as string | undefined)));
   server.registerTool('dsh_events', { description: 'Read a page of gateway session events after a cursor (DSH seq). Use next_cursor to continue.', annotations: readOnly, inputSchema: { session_id: id, run_id: id.optional(), cursor: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(50).optional() } },

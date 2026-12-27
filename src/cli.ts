@@ -21,12 +21,18 @@ const { positionals, values } = parseArgs({ allowPositionals: true, options: {
   workspace: { type: 'string' }, home: { type: 'string' },
   provider: { type: 'string' }, model: { type: 'string' },
   profile: { type: 'string' }, patch: { type: 'string', multiple: true },
-  'live': { type: 'boolean' },
+  'live': { type: 'boolean' }, once: { type: 'boolean' },
   config: { type: 'string' }, stdio: { type: 'boolean' },
 }});
 
 async function main() {
   const [command] = positionals;
+  if (command === 'watch') {
+    if (!values.config || !positionals[1]) throw new Error('Usage: watch CODEX_EXE --config PATH [--once]');
+    const { watch } = await import('./watch.js');
+    await watch(values.config, positionals[1], values.once);
+    return;
+  }
   if (command === 'serve') {
     if (!values.config) throw new Error('Usage: serve --stdio --config PATH');
     const config = loadConfig(values.config);

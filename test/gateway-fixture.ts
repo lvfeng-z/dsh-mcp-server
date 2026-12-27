@@ -685,7 +685,7 @@ export class GatewayFixture {
     if (request === undefined || typeof request.path !== 'string') return failure('gateway/arguments-invalid', 'workspace/create needs {request:{path}}', {});
     const created = !this.workspaces.has(request.path);
     if (created) this.workspaces.set(request.path, `ws-${this.workspaces.size + 1}`);
-    return { ok: true, value: { workspace: { id: this.workspaces.get(request.path), path: request.path }, created } };
+    return { ok: true, value: { workspace: { workspaceId: this.workspaces.get(request.path), path: request.path }, created } };
   }
 
   private permissionPresetSet(args: Record<string, unknown>): unknown {
