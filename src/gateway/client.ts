@@ -1,5 +1,5 @@
 /**
- * HTTP-only gateway client for one Web DSH instance.
+ * Gateway client for one Web DSH instance.
  *
  * Wire contract (verified against DSH 0.3.0-rc.4 sources, see plan §4.1/A.1):
  * - `GET /connect?token=<launch-token>&interactions=none`, manual redirect,
@@ -323,6 +323,49 @@ export class GatewayClient {
     }
     if (result.error.code === 'session/wait-timeout') return { kind: 'wire-timeout' };
     throw gatewayErrorFromRemote(result.error);
+  }
+
+  /** Wait for a durable event after the last history read, without activating the session. */
+  async waitForEvent(sessionId: string, afterSeq: number, timeoutMs: number): Promise<boolean> {
+    // DSH binds the authenticated peer to the WebSocket lifetime. Keep the
+    // unary client's cookie independent so fresh subscriptions can reconnect.
+    const peer = new GatewayClient(this.options);
+    await peer.connect();
+    const signal = AbortSignal.timeout(timeoutMs);
+    const url = new URL(this.origin() + '/api/remote.mux');
+    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+    const NodeWebSocket = WebSocket as typeof import('undici-types').WebSocket;
+    const socket = new NodeWebSocket(url.href, { headers: { cookie: peer.cookie! } });
+    const streamId = randomUUID();
+    return new Promise<boolean>((done, fail) => {
+      const timeout = () => { done(false); socket.close(); };
+      const reject = (error: Error) => { fail(error); socket.close(); };
+      signal.addEventListener('abort', timeout, { once: true });
+      socket.addEventListener('error', () => reject(new GatewayError('gateway_unreachable', 'Session event stream failed', { sessionId })), { once: true });
+      socket.addEventListener('close', () => {
+        signal.removeEventListener('abort', timeout);
+        fail(new GatewayError('gateway_unreachable', 'Session event stream closed', { sessionId }));
+      }, { once: true });
+      socket.addEventListener('open', () => socket.send(JSON.stringify({
+        type: 'open', streamId, endpoint: 'session/follow',
+        payload: { args: { request: { address: { kind: 'session', sessionId }, maxMessages: 1 } } },
+      })));
+      socket.addEventListener('message', event => {
+        try {
+          const frame = JSON.parse(String(event.data));
+          if (frame.streamId !== streamId) return;
+          if (frame.type === 'error') throw gatewayErrorFromRemote(frame.error);
+          if (frame.type === 'end') throw new Error('Session event stream ended');
+          if (frame.type !== 'item') return;
+          const item = frame.value;
+          const cursor = item.type === 'snapshot' ? item.cursor : item.type === 'event' ? item.event.seq : undefined;
+          if (typeof cursor === 'number' && cursor > afterSeq) {
+            done(true);
+            socket.close();
+          }
+        } catch (error) { reject(error as Error); }
+      });
+    });
   }
 
   async events(request: SessionEventsRequest): Promise<SessionEventsPage> {

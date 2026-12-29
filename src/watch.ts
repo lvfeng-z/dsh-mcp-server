@@ -52,10 +52,8 @@ export async function observe(store: AttachStore, box: WakeStore, gateway: Gatew
   if (!run) throw Error('missing run');
   if (!isTerminalState(run.state)) {
     const state = await gateway.state({sessionId:run.session_id});
-    // Read ordered history for turn/end even if MCP is disconnected.
-    if (!state.running || state.pendingInput.length || store.lastRun(run.session_id)?.run_id !== run.run_id) {
-      await tasks.events(run.session_id,id,run.start_cursor);
-    }
+    // Use the same ordered task projection as MCP even if stdio is disconnected.
+    await tasks.events(run.session_id,id,run.start_cursor,1);
     const current = store.getRun(id)!;
     if (!isTerminalState(current.state)) {
       if (!state.pendingInput.length) {

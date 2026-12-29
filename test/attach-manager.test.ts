@@ -714,3 +714,169 @@ test('offline restart distinguishes stale approvals from new ones and never forw
     await h.manager.cancel(String(started.session_id),id);
   } finally {box.close();await h.close();}
 });
+
+for (const stopReason of ['completed', 'error', 'aborted']) {
+  test(`delegated attach run survives parent idle and collects the ${stopReason} settlement once`, async () => {
+    const h = await makeHarness();
+    const box = new WakeStore(h.attachDb);
+    let replay: AttachTaskManager | undefined;
+    try {
+      h.fixture.scriptTurn({ question: true });
+      const run = await h.manager.start(h.workspace, 'delegate a task', 'default', undefined, undefined,
+        '44444444-4444-7444-8444-444444444444');
+      replay = new AttachTaskManager(loadConfig(h.configPath), h.client, h.store2, true);
+      const sessionId = String(run.session_id);
+      const runId = String(run.run_id);
+      const parent = h.fixture.lifecycleSession(sessionId)!;
+      await awaitQuestion(h.fixture, sessionId);
+      assert.equal((await h.manager.wait(runId, 300)).answer_in, 'web-gui');
+      assert.equal((await h.manager.status(sessionId, runId)).state, 'awaiting_user');
+      await observe(h.store, box, h.client, h.manager, runId);
+      assert.equal(box.pending()[0].kind, 'awaiting_user');
+
+      const append = (type: string, data: unknown) =>
+        parent.events.push({ seq: ++parent.cursor, type, data });
+      const childId = 'owned-child';
+      append('subagent/catalog', { version: 3, childId, mode: 'continuable' });
+      append('assistant/message', { text: 'Partial parent output' });
+      append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+      parent.running = false;
+      parent.pendingInput = [];
+
+      const opened = Promise.withResolvers<void>();
+      const advanced = Promise.withResolvers<boolean>();
+      h.client.waitForEvent = async (id, cursor) => {
+        assert.equal(id, sessionId);
+        assert.equal(cursor, parent.cursor);
+        opened.resolve();
+        return advanced.promise;
+      };
+      h.client.wait = async () => ({
+        kind: 'value', value: {
+          reason: 'idle', state: await h.client.state({sessionId}),
+          output: { records: [], truncated: false },
+        },
+      });
+      const interim = h.manager.wait(runId, 3500);
+      await Promise.race([opened.promise, interim.then(() => assert.fail('Wait returned before following pending work'))]);
+      advanced.resolve(false);
+      const waiting = await interim;
+      assert.equal(waiting.state, 'running');
+      assert.equal(waiting.end_cursor, undefined);
+      assert.equal((await replay.status(sessionId, runId)).state, 'running');
+      await rejectsCode(h.manager.send(sessionId, 'follow-up while the child works'), 'busy');
+      // A live session outside the parent's catalog is irrelevant to this run.
+      const unrelated = await h.client.createSession({ cwd: h.workspace });
+      h.fixture.lifecycleSession(unrelated.sessionId)!.running = true;
+      await observe(h.store2, box, h.client, replay, runId);
+      assert.deepEqual(box.pending(), []);
+
+      const settlement = { id: 'child-settlement',
+        source: { kind: 'subagent-settled', senderSessionId: childId, stopReason },
+      };
+      append('agent/inbox/spliced', { target: 'next-turn', inserted: [settlement] });
+      assert.equal((await replay.status(sessionId, runId)).state, 'running');
+      append('turn/start', { turn: 2 });
+      append('user/message', settlement);
+      append('assistant/message', { text: 'Final result after collecting child outcome' });
+      append('turn/end', { turn: 2, reason: { kind: 'completed' } });
+      const final = await h.manager.wait(runId, 300);
+      assert.equal(final.state, 'completed');
+      assert.equal(final.result, 'Final result after collecting child outcome');
+      assert.equal(final.end_cursor, parent.cursor);
+      await observe(h.store2, box, h.client, replay, runId);
+      await replay.events(sessionId, runId, 0);
+      await observe(h.store2, box, h.client, replay, runId);
+      assert.deepEqual(box.pending().map(event => event.event_id), [runId + ':end']);
+    } finally { replay?.closeResources(); box.close(); await h.close(); }
+  });
+}
+
+for (const legacy of [false, true]) {
+  test(legacy ? 'recover a legacy premature completion without reusing its handled wake' :
+    'four parent turns retain the original run and deliver one final wake to its Codex thread', async () => {
+    const h = await makeHarness();
+    const box = new WakeStore(h.attachDb);
+    let replay: AttachTaskManager | undefined;
+    try {
+      const origin = '55555555-5555-7555-8555-555555555555';
+      h.fixture.scriptTurn({ question: true });
+      const start = await h.manager.start(h.workspace, 'delegate across four turns', 'default', 'four-turns', undefined, origin);
+      const sessionId = String(start.session_id);
+      const runId = String(start.run_id);
+      await awaitQuestion(h.fixture, sessionId);
+      const parent = h.fixture.lifecycleSession(sessionId)!;
+      parent.pendingInput = [];
+      parent.running = false;
+      const append = (type: string, data: unknown) => {
+        parent.events.push({seq: ++parent.cursor, type, data});
+      };
+      const delivered: string[] = [];
+      const target = {
+        read: async (id: string) => {
+          assert.equal(id, origin);
+          return {
+            id, status: {type: 'idle'}, turns: delivered.map((message, i) => ({
+              id: 'codex-turn-' + i, status: 'completed',
+              items: [{type: 'userMessage', content: [{type: 'text', text: message}]}],
+            })),
+          };
+        },
+        queue: async (event: Delivery) => { delivered.push(notice(event)); },
+        queued: async () => undefined,
+        startQueued: async () => assert.fail('unexpected wake retry'),
+      };
+      const drain = async () => {
+        for (const event of box.pending()) {
+          await deliver(box, target, event);
+          for (const pending of box.pending()) await deliver(box, target, pending);
+        }
+      };
+      for (let turn = 1; turn <= 3; turn++) {
+        const child = 'owned-' + turn;
+        append('subagent/catalog', {version: 3, childId: child, mode: 'continuable'});
+        append('assistant/message', {text: 'interim ' + turn});
+        append('turn/end', {turn, reason: {kind: 'completed'}});
+        if (legacy && turn === 1) {
+          const row = h.store.getRun(runId)!;
+          h.store.updateRun({...row, state: 'completed', end_cursor: parent.cursor, finish_reason: 'completed', result: 'interim 1'});
+          box.observe(h.store.getRun(runId)!);
+          await drain();
+          assert.equal(delivered.length, 1);
+          assert.deepEqual(box.active(), []);
+          assert.equal((await h.manager.status(sessionId, runId)).result, 'interim 1');
+        } else if (!legacy) {
+          assert.equal((await h.manager.status(sessionId, runId)).state, 'running');
+          assert.deepEqual(box.active(), [runId]);
+          await observe(h.store, box, h.client, h.manager, runId);
+        }
+        assert.deepEqual(box.pending(), []);
+        const settlement = {id: 'settlement-' + turn, source: {kind: 'subagent-settled', senderSessionId: child}};
+        append('agent/inbox/spliced', {target: 'next-turn', inserted: [settlement]});
+        append('turn/start', {turn: turn + 1});
+        append('user/message', settlement);
+      }
+      const report = 'Final acceptance report from turn 4';
+      append('assistant/message', {text: report});
+      append('workspace/changes', {});
+      append('turn/end', {turn: 4, reason: {kind: 'completed'}});
+      if (!legacy) await observe(h.store, box, h.client, h.manager, runId);
+      replay = new AttachTaskManager(loadConfig(h.configPath), h.client, h.store2);
+      const status = await replay.status(sessionId, runId);
+      assert.equal(status.run_id, runId);
+      assert.equal(status.state, 'completed');
+      assert.equal(status.result, report);
+      assert.equal(status.end_cursor, parent.cursor);
+      assert.equal((await replay.status(sessionId)).result, report);
+      assert.equal(h.store.getRun(runId)?.result, report);
+      await drain();
+      await replay.events(sessionId, runId, 0);
+      await observe(h.store, box, h.client, replay, runId);
+      await drain();
+      assert.deepEqual(box.active(), []);
+      assert.deepEqual(box.pending(), []);
+      assert.equal(delivered.length, 1);
+      assert.ok(delivered[0].startsWith('[DSH-EVENT ' + runId + ':end]'));
+    } finally { replay?.closeResources(); box.close(); await h.close(); }
+  });
+}

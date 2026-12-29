@@ -181,6 +181,26 @@ export class AttachStore {
     return row === undefined ? undefined : this.runFromRow(row);
   }
 
+  nextRunStart(run: AttachRunRecord): number | undefined {
+    const row = this.db.prepare(`SELECT MIN(start_cursor) AS cursor FROM runs
+      WHERE session_id=? AND run_id<>? AND start_cursor>=?`)
+      .get(run.session_id, run.run_id, run.start_cursor);
+    return row?.cursor == null ? undefined : Number(row.cursor);
+  }
+
+  /** Compare-and-set a legacy result without changing its route or delivery receipts. */
+  recoverCompletion(run: AttachRunRecord, oldEnd: number): void {
+    const end = run.end_cursor;
+    if (end === undefined || end <= oldEnd || !isTerminalState(run.state)) return;
+    this.transaction(() => {
+      const nextStart = this.nextRunStart(run);
+      if (nextStart !== undefined && nextStart < end) return;
+      this.db.prepare(`UPDATE runs SET state=?,end_cursor=?,finish_reason=?,result=?,error=?,updated_at=?
+        WHERE run_id=? AND state='completed' AND end_cursor=?`)
+        .run(run.state, end, nullable(run.finish_reason), nullable(run.result), nullable(run.error), now(), run.run_id, oldEnd);
+    });
+  }
+
   insertSession(session: AttachSessionRecord): void {
     this.db.prepare('INSERT OR IGNORE INTO sessions (session_id,workspace,profile_name,permission_mode,agent_preset,closed,created_at) VALUES (?,?,?,?,?,?,?)')
       .run(session.session_id, session.workspace, session.profile_name, session.permission_mode, nullable(session.agent_preset), Number(session.closed ?? false), session.created_at);

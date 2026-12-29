@@ -9,7 +9,7 @@
 - **attach（缺省）**：`serve --stdio` 由本进程直接通过 HTTP 连接已运行的 DSH Web 实例（配置 `gateway.base_url`，可含 `host_file` / `token_file`），不 spawn DSH 子进程，也不再需要 daemon。没有 `mode` 字段的配置即按 attach 解析，因此必须提供 `gateway` 节（至少 `base_url`），否则配置解析失败。attach 下 `dsh_runtime_info` 回报 `mode: "attach"` 与 `spawn_capable: false`；提问与审批直接在 Web GUI 中作答，`dsh_respond` 为退役桩。
 - **spawn（显式）**：仅当配置显式写 `"mode": "spawn"` 时走旧路径——本地 daemon 加 spawn 的 DSH 运行时。本 README 其余章节（daemon 启动、`doctor`、`smoke`、SDK 版本对齐等）描述的是该模式；attach 下不适用。
 
-Attach mode: dsh_wait, dsh_status and dsh_events report state and the final reply in result. Web wait only returns assistant messages, so the server reads turn/end from session history. Pass next_cursor as cursor for the next event page.
+Attach 模式按父会话历史中的委派登记及结果回传跟踪任务。父轮次空闲时，只要本 run 发起的子代理仍待结算或父会话仍待处理回传，任务就保持 `running`。`dsh_wait` 在父会话空闲期间通过 WebSocket 的 `session/follow` 等待后续事件。任务收口后，原 `run_id` 返回最终 `result` 和 `end_cursor`。`dsh_events` 用 `next_cursor` 继续分页。
 
 ## 运行环境
 
@@ -152,10 +152,12 @@ node dist/cli.js watch $codexExe --config $configPath
 
 监听器和 serve 使用同一份配置、同一个 attach.sqlite。每个库仅运行一个独立监听器，建议交由本地进程管理器监督。Ctrl+C 停止，重启后从数据库继续。加 --once 仅执行一轮（可能只完成入队，需再执行以确认新轮次）。普通 MCP 进程和桌面轮次不必持续等待。本命令不创建 DSH 宿主，不启停 Codex 服务，也不注册开机任务。
 
+升级后，`dsh_status` 或 `dsh_wait` 可校正旧版提前完成的记录。服务重放会话历史，确认直属子代理的回传与父会话续轮，遇到人工输入或下一个 MCP run 时停止归属推断。有完整证据表明原任务在更晚的游标收口时，服务更新原 `run_id` 的最终结果及游标。历史不足、网关离线或原任务尚未收口时保留旧记录，后续查询可重试。恢复保留原通知路由和投递回执。已经处理的 `:end` 仍占用原去重键，查询恢复不会补投。
+
 ### 投递语义与排查
 
 - attach 下 dsh_start、dsh_send 从 SDK extra._meta.threadId 读取原线程，随 run_id 同事务登记，用户输入不得指定目标。只给可信本地 Codex 客户端启用。返回 wake=registered 代表已登记，并不表示监听进程在线。缺少 ID 返回 missing_thread_id，只能手动查。旧运行不追溯。每个后续 run 独立绑定；相同 request_id 跨线程重用会被拒绝。
-- 本地监听每三秒检查活跃运行。Web 记录 turn/end 后按状态通知完成、失败、取消或中断。遇到 pendingInput 时按问题事件序号去重，问题与审批仍由用户在 DSH Web 处理。已经解决且未送出的提醒可过期。终态无论最终文本写什么都通知，由原会话核对业务验收。连接中断先保留进度，在标准错误报告异常。
+- 本地监听每三秒检查活跃运行，与 MCP 使用同一任务完成条件。本 run 的子代理回传且父会话处理结果并结束轮次后，监听器按任务状态回投终态。遇到 pendingInput 时按问题事件序号去重，问题与审批仍由用户在 DSH Web 处理。已经解决且未送出的提醒可过期。终态由原会话核对业务验收。连接中断先保留进度，在标准错误报告异常。
 - 队列按原线程串行。每条通知仅包含固定模板、状态、事件键及会话和运行编号。调用 codex queue --remote … --thread … --resume，忙碌会话等到空闲。Codex 自动开启新轮次会消耗模型额度。回投绝不代答审批。使用 dsh_status 时须指定 session_id 和 run_id。
 - 故障时先查 wake_routes 和 wake_outbox。pending 表示等待，sending 表示尚未确认 CLI 结果，accepted 表示已受理或轮次进行中，handled 表示在目标线程看见含事件标记的用户消息且该轮已完成，turn_failed 表示回投轮失败，obsolete 表示提醒已过期。handled 不代表项目验收通过，也不保证模型成功读取 DSH 结果。对 turn_failed 应人工核对，避免自动重复执行。
 - 重启先查询目标线程历史和排队消息。对发送结果不明的事件等待 60 秒，优先启动同一队列项。只有线程空闲、没有投递证据并复读历史仍未命中时才补投。禁止人工重复发送同一事件。SQLite 与 Codex 之间没有分布式事务；若服务重置、线程删除、历史与队列均丢失或不再保留事件标记，无法保证严格恰好一次。保留可追溯的 attach.sqlite，勿清空状态目录。
