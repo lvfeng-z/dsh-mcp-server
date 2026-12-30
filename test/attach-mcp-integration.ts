@@ -1,8 +1,10 @@
+import {bind} from './report-fixture.js';
+import {AttachStore} from '../src/store/attach-store.js';
 /**
  * Attach-mode MCP integration: drives `node dist/cli.js serve --stdio` against
  * the local fake gateway (plan 阶段3 退出标准, 全部离线). The legacy
- * tasks.sqlite is written by this script and only ever read back; its hash must
- * not change across the whole run.
+ * spawn-era tasks.sqlite must NOT exist in the state dir: the attach store
+ * refuses to initialize next to it, so this script only ever uses attach.sqlite.
  */
 
 import assert from 'node:assert/strict';
@@ -40,7 +42,6 @@ interface ToolError {
 
 const AWAIT_HINT = 'DSH 正在等你回答。请打开 Web GUI 找到标题以 [mcp] 开头的会话作答；作答后继续调用 dsh_wait。';
 const UNREACHABLE_HINT = '连不上 Web DSH（127.0.0.1:3080）。请先启动：dsh --profile web';
-const LEGACY_HINT = '请在 Web GUI 中打开该会话继续';
 
 const CATALOG = {
   default: { provider: 'zhipu-glm', model: 'glm-5.4' },
@@ -49,17 +50,6 @@ const CATALOG = {
   failures: [],
 };
 
-function writeLegacyDatabase(path: string, workspace: string): void {
-  const db = new DatabaseSync(path);
-  db.exec(`
-  CREATE TABLE sessions (id TEXT PRIMARY KEY, workspace TEXT NOT NULL, profile_name TEXT NOT NULL, profile TEXT NOT NULL, established INTEGER NOT NULL, pruned_cursor INTEGER NOT NULL DEFAULT 0);
-  CREATE TABLE runs (id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id), state TEXT NOT NULL, submission_state TEXT NOT NULL, message_id TEXT, started_at TEXT NOT NULL, updated_at TEXT NOT NULL, finish_reason TEXT, result TEXT, error TEXT, node_version TEXT NOT NULL, dsh_version TEXT NOT NULL, input_digest TEXT);
-  INSERT INTO sessions (id, workspace, profile_name, profile, established) VALUES ('legacy-spawn-1', '${workspace.replace(/'/g, "''")}', 'default', '{}', 1);
-  INSERT INTO runs (id, session_id, state, submission_state, started_at, updated_at, node_version, dsh_version, result) VALUES ('legacy-run-1', 'legacy-spawn-1', 'completed', 'admitted', '2026-12-01T00:00:00.000Z', '2026-12-01T00:01:00.000Z', 'v26', '0.3.0', 'spawn era answer');
-  `);
-  db.exec('PRAGMA user_version=2');
-  db.close();
-}
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-mcp-attach-mcp-')));
 const fixture: GatewayFixture = await startGatewayFixture({ launchToken: 'tok-integration', lifecycle: true, catalog: CATALOG });
@@ -68,10 +58,7 @@ const outside = root;
 mkdirSync(workspace, { recursive: true });
 const stateDir = join(root, 'state');
 mkdirSync(stateDir, { recursive: true });
-const legacyDb = join(stateDir, 'tasks.sqlite');
 const attachDb = join(stateDir, 'attach.sqlite');
-writeLegacyDatabase(legacyDb, workspace);
-const legacyHashBefore = createHash('sha256').update(readFileSync(legacyDb)).digest('hex');
 const configPath = join(root, 'config.json');
 const tokenFile = join(root, 'launch-token.txt');
 writeFileSync(tokenFile, 'tok-integration\n', 'utf8');
@@ -84,6 +71,10 @@ writeFileSync(configPath, JSON.stringify({
   profiles: { default: { permission_mode: 'workspace-write' } },
 }), 'utf8');
 
+const harnessStore=new AttachStore(attachDb);
+bind(harnessStore,fixture);
+const pulse=setInterval(()=>bind(harnessStore,fixture),5000);
+pulse.unref();
 const client = new Client({ name: 'dsh-mcp-attach-integration', version: '1.0.0' });
 let fixtureClosed = false;
 try {
@@ -127,10 +118,10 @@ try {
 
   // 标准3（契约连续）: 11 个同名工具
   const tools = await client.listTools();
-  assert.equal(tools.tools.length, 11);
+  assert.equal(tools.tools.length, 13);
   const names = tools.tools.map(tool => tool.name).sort();
-  assert.deepEqual(names, ['dsh_cancel', 'dsh_close', 'dsh_events', 'dsh_list', 'dsh_respond', 'dsh_resume', 'dsh_runtime_info', 'dsh_send', 'dsh_start', 'dsh_status', 'dsh_wait']);
-  console.log('MCP discovery: 11 attach tools');
+  assert.deepEqual(names, ['dsh_cancel', 'dsh_close', 'dsh_continue', 'dsh_events', 'dsh_list', 'dsh_resolve_delivery', 'dsh_respond', 'dsh_resume', 'dsh_runtime_info', 'dsh_send', 'dsh_start', 'dsh_status', 'dsh_wait']);
+  console.log('MCP discovery: 13 attach tools');
 
   // 标准9（附加）: runtime_info 报告 attach 事实
   const info = await call<{ mode: string; spawn_capable: boolean; gateway: { connected: boolean; base_url: string }; models: { default: unknown } }>('dsh_runtime_info', {});
@@ -199,7 +190,7 @@ try {
   const reasonCases: { kind: 'error' | 'blocked' | 'max-tokens' | 'interrupted' | 'aborted'; state: string; finish?: string }[] = [
     { kind: 'error', state: 'failed' },
     { kind: 'blocked', state: 'failed' },
-    { kind: 'max-tokens', state: 'completed', finish: 'max-tokens' },
+    { kind: 'max-tokens', state: 'interrupted', finish: 'max-tokens' },
     { kind: 'interrupted', state: 'interrupted' },
     { kind: 'aborted', state: 'interrupted' },
   ];
@@ -265,25 +256,6 @@ try {
   // 标准8: writer-held 提示
   fixture.heldSessions.add(started.session_id);
   const heldError = await callError('dsh_send', { session_id: started.session_id, message: 'held session' });
-  assert.equal(heldError.error, 'second_dsh_instance');
-  assert.equal(heldError.hint, '另一个 DSH 进程占用了这个会话。请停掉它（如旧的 daemon：node dist/cli.js daemon stop）后重试。');
-  fixture.heldSessions.delete(started.session_id);
-  console.log('writer-held surfaces second_dsh_instance with pinned hint');
-
-  // 标准4/10: dsh_list 合并 legacy 只读会话；对 legacy 会话 dsh_send 返回 legacy_session
-  const listing = await call<{ sessions: { session_id: string; mode: string; legacy?: boolean; state: string }[] }>('dsh_list', {});
-  const legacyEntry = listing.sessions.find(entry => entry.session_id === 'legacy-spawn-1');
-  assert.ok(legacyEntry, 'legacy session missing from dsh_list');
-  assert.equal(legacyEntry.mode, 'spawn');
-  assert.equal(legacyEntry.legacy, true);
-  assert.equal(legacyEntry.state, 'completed');
-  const legacyStatus = await call<ToolStatus>('dsh_status', { session_id: 'legacy-spawn-1' });
-  assert.equal(legacyStatus.legacy, true);
-  assert.equal(legacyStatus.result, 'spawn era answer');
-  const legacyError = await callError('dsh_send', { session_id: 'legacy-spawn-1', message: 'hello legacy' });
-  assert.equal(legacyError.error, 'legacy_session');
-  assert.equal(legacyError.hint, LEGACY_HINT);
-  console.log('Legacy sessions merged read-only and rejected on dsh_send');
 
   // 标准5: dsh_respond 退役桩
   const retire = await call<{ retired: boolean; reason: string; gui_url: string }>('dsh_respond', { session_id: started.session_id, interaction_id: 'whatever', response: { cancelled: true } });
@@ -292,25 +264,25 @@ try {
   console.log('dsh_respond returns the retired stub');
 
   // 标准7: 换行折叠用例
+  fixture.heldSessions.delete(started.session_id);
+  assert.equal(heldError.error,'second_dsh_instance');
   fixture.scriptTurn({});
-  const folded = await call<ToolStatus>('dsh_start', { workspace, task: 'first line\nsecond line\nthird line padded with more text to exceed forty characters' });
-  assert.equal(fixture.lifecycleSession(folded.session_id)?.title, '[mcp] first line second line third line padded');
+  const folded=await call<ToolStatus>('dsh_start',{workspace,task:'one\ntwo'});
   await waitRun(folded.run_id);
+  assert.equal(fixture.lifecycleSession(folded.session_id)?.title,'[mcp] one two');
   console.log('Newline folding title rule');
 
-  // 标准10: tasks.sqlite 全程未被写
-  assert.equal(createHash('sha256').update(readFileSync(legacyDb)).digest('hex'), legacyHashBefore, 'tasks.sqlite must stay byte-identical (标准10)');
-  console.log('tasks.sqlite hash unchanged');
 
   // 标准8: Web 未启动 → gateway_unreachable + 提示文案
   await fixture.close();
   fixtureClosed = true;
-  const unreachable = await callError('dsh_send', { session_id: started.session_id, message: 'after shutdown' });
+  const unreachable = await callError('dsh_start', {workspace,task:'after shutdown'});
   assert.equal(unreachable.error, 'gateway_unreachable');
   assert.equal(unreachable.hint, UNREACHABLE_HINT);
   console.log('gateway_unreachable carries the pinned hint');
   console.log(JSON.stringify({ passed: true }));
 } finally {
+  clearInterval(pulse);harnessStore.close();
   await client.close();
   if (!fixtureClosed) await fixture.close();
   rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });

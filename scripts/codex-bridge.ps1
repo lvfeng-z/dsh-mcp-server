@@ -76,7 +76,7 @@ try {
       }
       if (!(Alive $watcher)) {
         if (!(Alive $server)) { throw 'No server' }
-        $watcher = Launch $node ('"'+$entry+'" watch "'+$cli+'" --config "'+$config+'"') 'watch'
+        $watcher = Launch $node ('"'+$entry+'" watch --config "'+$config+'"') 'watch'
         @{supervisor=$PID; server=$server.Id; watcher=$watcher.Id; started=(Get-Date -Format o)} | ConvertTo-Json -Compress | Set-Content -LiteralPath $state -Encoding UTF8
       }
     } catch { Note ('retry: ' + $_.Exception.GetType().Name) }

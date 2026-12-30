@@ -9,7 +9,15 @@
 - **attach（缺省）**：`serve --stdio` 由本进程直接通过 HTTP 连接已运行的 DSH Web 实例（配置 `gateway.base_url`，可含 `host_file` / `token_file`），不 spawn DSH 子进程，也不再需要 daemon。没有 `mode` 字段的配置即按 attach 解析，因此必须提供 `gateway` 节（至少 `base_url`），否则配置解析失败。attach 下 `dsh_runtime_info` 回报 `mode: "attach"` 与 `spawn_capable: false`；提问与审批直接在 Web GUI 中作答，`dsh_respond` 为退役桩。
 - **spawn（显式）**：仅当配置显式写 `"mode": "spawn"` 时走旧路径——本地 daemon 加 spawn 的 DSH 运行时。本 README 其余章节（daemon 启动、`doctor`、`smoke`、SDK 版本对齐等）描述的是该模式；attach 下不适用。
 
-Attach 模式按父会话历史中的委派登记及结果回传跟踪任务。父轮次空闲时，只要本 run 发起的子代理仍待结算或父会话仍待处理回传，任务就保持 `running`。`dsh_wait` 在父会话空闲期间通过 WebSocket 的 `session/follow` 等待后续事件。任务收口后，原 `run_id` 返回最终 `result` 和 `end_cursor`。`dsh_events` 用 `next_cursor` 继续分页。
+Attach 委派由 DSH 主会话主动报告。即使主轮正常结束、父子会话全部空闲，原任务仍保持开放。监听器只在符合条件时向原会话发一次自查。只有根会话调用 `mcp__dsh__report` 提交 `kind: "final"`，主历史中的调用 ID、参数、成功结果和独立回执通过核验，且该轮正常结束，才会回投 `completed`。自然语言、子代理提交和等待超时均不能替代这条证据。业务交付由调用方另行验收。
+
+需要 Codex 决策时使用 `kind: "handoff"`；等待外部触发时用 `mcp__dsh__register_wait`。工具返回 pending_verification 后等待主历史核对。超时用 `mcp__dsh__report_status` 查询，最多重试两次同一 report_id 和相同内容，每次请求独立取回执。连续超时保持待核验。
+
+### Attach 委派状态
+
+查看 `dsh_status`、`dsh_wait`、`dsh_events` 或 `dsh_list` 的 sessions 条目时，先看 state 和 tracking.terminal。tracking.parent_turn 表示父历史最近的轮次边界（started、idle、unknown）。unsettled_children 列出待结算子会话 ID，delivered_start_unknown 标出其中已送达、启动未确认的续派。pending_settlements 列出父会话尚未消费的结算消息 ID。离线列表可能使用缓存。
+
+子代理续派成功只说明已送达。父会话消费结算通知后继续跟踪同一 run。请核对 report_state、review_state、waiting_external、delivery_state 和 observed_cursor。正常父轮结束没有最终报告时，watch 复核父子状态、队列与待审批项后才投递自查。自查仍无结论时只提醒一次。子会话状态不可读时保留待核查标记。最终报告若仍有未结算项，请同时检查 outcome 和报告证据。
 
 ## 运行环境
 
@@ -27,6 +35,7 @@ Attach 模式按父会话历史中的委派登记及结果回传跟踪任务。�
 npm ci
 npm run typecheck
 npm test
+npm run test:attach
 npm run build
 npm run doctor
 npm run smoke
@@ -47,6 +56,16 @@ npm run test:workspace
 
 ## 通用 MCP 服务
 
+attach 部署共三个 CLI 入口，共用同一份配置与 `state_dir`：
+
+| 入口 | 命令 | 职责 |
+| --- | --- | --- |
+| `serve` | `node dist/cli.js serve --stdio --config PATH` | 标准 MCP stdio 服务，供 MCP 客户端调用全部 `dsh_*` 工具。 |
+| `watch` | `node dist/cli.js watch --config PATH [--once]` | 常驻监听器：推进任务状态、空闲自查与终态回投 Codex 线程（见下文「启动与停止」）。 |
+| `reports` | `node dist/cli.js reports --config PATH` | 独立 stdio MCP 服务（`dsh-reports`），把 `report`、`register_wait`、`report_status` 暴露给被委派的 DSH 根会话，负责暂存与验证状态记录。 |
+
+DSH Web 的 MCP 客户端须以服务名 `dsh` 拉起 `reports`。根历史的工具名依赖这个名字。`watch` 与 `reports` 在同一库内均须有最近 30 秒的心跳，缺任一项时拒绝新委派。心跳只能证明进程已连接，正式部署时还须核对主会话可见工具。后文的 daemon 和 SDK 恢复说明仅用于显式 spawn 模式。
+
 复制 `config.example.json` 为使用者的配置文件，根据现有 DSH 设置填写模型路由、DSH_HOME、可信 patch 和授权工作区。配置中的相对路径以配置文件目录为基准，MCP 工具调用的 `workspace` 应使用项目绝对路径。
 
 在独立 Windows 用户终端先启动 daemon 后，当前 NVM 默认 Node.js 下的 MCP 接入命令为：
@@ -65,6 +84,10 @@ node dist/cli.js daemon stop --config C:/path/to/config.json
 
 第一条命令后台启动单实例任务服务，也可省略 `start` 在前台运行。第二、三条可从其他终端执行。默认仅使用 Windows 本地命名管道及每次启动生成的访问令牌，服务状态和令牌文件默认位于用户主目录的 `.dsh-mcp-server/<配置路径摘要>/` 下。可在配置中指定 `state_dir`（相对路径基于配置文件），该目录应位于当前用户私有、受 Windows ACL 保护的位置。多个客户端应使用同一配置和 state_dir。daemon 不监听 TCP 端口。
 
+### 状态库 attach.sqlite（schema v2）
+
+新版 attach 使用独立的空 state_dir，初始化 attach.sqlite（user_version=2、protocol_v2 标记表）。旧库或同目录存在 tasks.sqlite 会被拒绝。旧实例与未完成 run 由操作者另行接管。保留原目录，不迁移、不补投、不覆盖。回滚应切回原配置和原库。请保管好新版数据库及回执记录。
+
 标准 MCP 客户端配置示例：
 
 ```json
@@ -80,19 +103,21 @@ node dist/cli.js daemon stop --config C:/path/to/config.json
 
 适配本机 Codex 时也可使用 NVM 稳定 shim 作为 `command`，确保使用用户的默认 Node.js。Codex CLI 的注册命令为 `codex mcp add dsh -- node C:/path/to/dsh-mcp-server/dist/cli.js serve --stdio --config C:/path/to/config.json`。
 
-本机正式注册已经完成，实际配置位置、允许的工作区、执行 profile 以及不调用模型的复核命令见 [Codex 正式 MCP 接入](doc/client-setup.md)。
+以下为 attach 工具。部署步骤见 [Windows 配置](doc/client-setup.md)。
 
 | 工具 | 用途 |
 | --- | --- |
-| `dsh_runtime_info` | 获取当前 Node.js、DSH、SDK 版本及可选执行配置。 |
+| `dsh_runtime_info` | 获取网关连通性、模型目录及可选执行配置。 |
 | `dsh_start` | 提交任务，立即取得 session/run ID。 |
-| `dsh_status`, `dsh_wait`, `dsh_events`, `dsh_list` | 查询进度、有限等待、分页读取通知及会话列表。 |
 | `dsh_send` | 向空闲会话发送新的任务或修订消息。 |
-| `dsh_respond` | 回答原生 DSH 问题或单次审批请求。 |
-| `dsh_cancel` | 停止活动轮次并关闭其运行时。 |
-| `dsh_close`, `dsh_resume` | 关闭空闲运行时及按 DSH 原生会话恢复。 |
+| `dsh_status`, `dsh_wait`, `dsh_events`, `dsh_list` | 查询进度、有限等待、分页读取通知及会话列表。 |
+| `dsh_respond` | 退役桩：提问与审批一律在 DSH Web GUI 作答。 |
+| `dsh_cancel` | 停止活动轮次；网关会话缺失视为已结束。 |
+| `dsh_close`, `dsh_resume` | 本地关闭标记及状态别名。 |
+| `dsh_continue` | 继续绑定的未收口 run；带 wait_id 恢复已登记的外部回调。 |
+| `dsh_resolve_delivery` | 运维者显式确认或重试投递不明的通知；重试可能造成重复送达。 |
 
-`dsh_start` 和 `dsh_send` 返回业务 `session_id` 与 `run_id`，调用方可并行查询进度。`dsh_wait` 默认最多等待 5 秒，可重复调用；`awaiting_user` 表示需通过 `dsh_respond` 提交交互响应。任务的 `completed` 表示 DSH 根会话及本轮异步子代理均已结束，包含子代理结果唤醒根会话后的最终回复。调用方根据实际任务验收条件继续审查。
+dsh_start 和 dsh_send 创建新 run。已有开放委派时使用 dsh_continue，沿用原 session_id 和 run_id。审批、提问请在 DSH Web 处理。dsh_wait 超时仅返回进度。completed 表示主会话报告已核验并正常收口，投递与业务验收另查。下方工作区同步、daemon 恢复和真实模型测试章节仅说明 spawn 模式。
 
 ### DSH Web 工作区归属
 
@@ -110,7 +135,7 @@ node dist/cli.js daemon stop --config C:/path/to/config.json
 
 MCP 在 SDK 建立会话、确认原生工作目录且完整任务轮次结束后，将归属请求持久化到 `DSH_HOME/mcp-workspace-sync`。运行中（包括根会话已空闲而子代理仍在运行）通过 MCP 查询状态；Web 读取独立 SDK 进程的活动历史时可能将未结束的轮次显示为中断。Web 插件校验原生会话头与授权目录，通过 DSH 的工作区注册表复用真实路径完全匹配的工作区（保留名称与 ID），或创建该目录对应的工作区，并挂接原生会话 ID。在原生会话有消息后，插件向 Web 客户端发布会话列表新增事件。Web 在线时自动处理；离线时请求保留，待下次 Web 启动处理。一个 DSH_HOME 应由一个 Web 主机负责工作区管理。已挂接的历史会话保持工作区成员关系，续接实施期间仍以 MCP 状态为准。中断状态不确定的会话在成功恢复后可重新提交归属请求。
 
-`dsh_status`、`dsh_wait` 和 `dsh_list` 返回 `web_workspace`：`not_queued` 表示还未提交归属请求，`pending` 表示等待 Web 处理，`attached` 表示 Web 已确认归属并提供工作区 ID、路径和标题，`rejected` 表示校验拒绝，`unavailable` 表示读取状态失败。归属确认记录的是首次成功关联；用户在 Web 中删除或调整工作区后，历史确认不会自动重写其操作。
+`dsh_status`、`dsh_wait` 和 `dsh_list` 返回 `web_workspace`：`not_queued` 表示还未提交归属请求，`pending` 表示等待 Web 处理，`attached` 表示 Web 已确认归属并提供工作区 ID、路径和标题，`rejected` 表示校验拒绝，`unavailable` 表示读取状态失败。归属确认记录的是首次成功关联；用户在 Web 中删除或调整工作区后，历史确认不会自动重写其操作。DSH Web 的 workspace/create 返回 workspace.workspaceId，新建会话必须使用这个 ID，且返回目录须与授权的物理目录一致；ID 为空或路径不符时拒绝建会话，已有会话不会迁移目录。
 
 ### 断线重连与重启恢复
 
@@ -134,33 +159,27 @@ npm run smoke -- --live --home <DSH_HOME> --provider <PROVIDER> --model <MODEL> 
 
 可选的 Codex 真实模型端到端验收使用相同参数，例如 `npm run test:codex -- --live --home <DSH_HOME> --provider <PROVIDER> --model <MODEL> --patch <OVERLAY_PATH>`。它使用临时 Codex 配置及隔离工作区，通过 Codex 原生 MCP 调用接口实测 DSH 写入文件、查询事件和会话续接。
 
-## Codex 原会话通知（attach，默认关闭）
+## Codex 原会话通知（attach）
 
 [Windows 部署、登录自启和回滚](doc/client-setup.md)
 
-DSH Web 的 workspace/create 返回 workspace.workspaceId。新建会话必须使用这个 ID，且返回目录须与授权的物理目录一致；ID 为空或路径不符时拒绝建会话。已有会话不会迁移目录。
-
-### 启动与停止
-
-1. Codex 桌面端与监听器必须使用同一个受信任的本机 App Server。仅支持 ws://127.0.0.1:端口。确认桌面进程实际连接此端口。不要将控制服务暴露到外网。Windows 桌面 WebSocket 接入属实验功能。
-2. 在 attach 服务 JSON 顶层选择性设置 `"codex_wake_url": "ws://127.0.0.1:48763"`，为每个不同的 App Server 分配独立的 state_dir。重新加载 MCP。不要在任务中途换库、换端点或使用不同的临时线程配置。桌面端冷恢复会读取常规 MCP 配置。
-3. 构建后在工作目录用同一 Windows 用户另开一个进程。PowerShell 示例（变量中填入各自的绝对路径）：
+使用受信任的回环 App Server，在 attach 配置中设置 codex_wake_url 和独立 state_dir。serve、reports 和 watch 读取同一配置，每个库仅运行一个常驻监听器：
 
 ```powershell
-node dist/cli.js watch $codexExe --config $configPath
+node dist/cli.js watch --config $configPath
 ```
 
-监听器和 serve 使用同一份配置、同一个 attach.sqlite。每个库仅运行一个独立监听器，建议交由本地进程管理器监督。Ctrl+C 停止，重启后从数据库继续。加 --once 仅执行一轮（可能只完成入队，需再执行以确认新轮次）。普通 MCP 进程和桌面轮次不必持续等待。本命令不创建 DSH 宿主，不启停 Codex 服务，也不注册开机任务。
-
-升级后，`dsh_status` 或 `dsh_wait` 可校正旧版提前完成的记录。服务重放会话历史，确认直属子代理的回传与父会话续轮，遇到人工输入或下一个 MCP run 时停止归属推断。有完整证据表明原任务在更晚的游标收口时，服务更新原 `run_id` 的最终结果及游标。历史不足、网关离线或原任务尚未收口时保留旧记录，后续查询可重试。恢复保留原通知路由和投递回执。已经处理的 `:end` 仍占用原去重键，查询恢复不会补投。
+watch --once 只执行一次检查，无法替代常驻心跳。现用服务切换前应单独安排部署。不要同时用不同协议的进程访问同一状态库。
 
 ### 投递语义与排查
 
-- attach 下 dsh_start、dsh_send 从 SDK extra._meta.threadId 读取原线程，随 run_id 同事务登记，用户输入不得指定目标。只给可信本地 Codex 客户端启用。返回 wake=registered 代表已登记，并不表示监听进程在线。缺少 ID 返回 missing_thread_id，只能手动查。旧运行不追溯。每个后续 run 独立绑定；相同 request_id 跨线程重用会被拒绝。
-- 本地监听每三秒检查活跃运行，与 MCP 使用同一任务完成条件。本 run 的子代理回传且父会话处理结果并结束轮次后，监听器按任务状态回投终态。遇到 pendingInput 时按问题事件序号去重，问题与审批仍由用户在 DSH Web 处理。已经解决且未送出的提醒可过期。终态由原会话核对业务验收。连接中断先保留进度，在标准错误报告异常。
-- 队列按原线程串行。每条通知仅包含固定模板、状态、事件键及会话和运行编号。调用 codex queue --remote … --thread … --resume，忙碌会话等到空闲。Codex 自动开启新轮次会消耗模型额度。回投绝不代答审批。使用 dsh_status 时须指定 session_id 和 run_id。
-- 故障时先查 wake_routes 和 wake_outbox。pending 表示等待，sending 表示尚未确认 CLI 结果，accepted 表示已受理或轮次进行中，handled 表示在目标线程看见含事件标记的用户消息且该轮已完成，turn_failed 表示回投轮失败，obsolete 表示提醒已过期。handled 不代表项目验收通过，也不保证模型成功读取 DSH 结果。对 turn_failed 应人工核对，避免自动重复执行。
-- 重启先查询目标线程历史和排队消息。对发送结果不明的事件等待 60 秒，优先启动同一队列项。只有线程空闲、没有投递证据并复读历史仍未命中时才补投。禁止人工重复发送同一事件。SQLite 与 Codex 之间没有分布式事务；若服务重置、线程删除、历史与队列均丢失或不再保留事件标记，无法保证严格恰好一次。保留可追溯的 attach.sqlite，勿清空状态目录。
-- 验证：npm test，npm run test:attach。实机用同工作区两个独立持久线程、隔离 state_dir 和单独测试会话。核对 Web 的实际 cwd、各自的 thread_id、每个事件在目标历史中的唯一用户消息、turn_id、处理结果和对侧零命中。测试停机间结束，以及入队成功后、本地回执写入之前退出两种场景。
+- 原 Codex 线程主动调用 `dsh_cancel` 后，若返回 `state=cancelled` 和 `cancel_receipt`，请立即用返回的 `session_id`、`run_id` 和 `ack_receipt=cancel_receipt` 再调用一次 `dsh_cancel`。确认操作幂等，只登记回执。监听器也会从原线程中核对已成功的取消工具结果，匹配会话、run 和回执。已确认时取消通知显示 `acknowledged`，保留 run 的取消终态。取消响应返回后至少预留 30 秒，仍无确认则按原路补投一次。已经开始入队的事件继续对账，迟到的确认无法撤回它。Web 取消和其他线程发起的取消保留原有通知。
+- 首次投递前若 Codex 读取历史返回 -32600，监听器会另查原线程元数据。无法安全判断时进入 `thread_unavailable`，每 30 秒重新探测。检查 `dsh_status.deliveries`，在原线程发送首条消息后等待自动恢复。如果线程从未持久化且无法重新打开，直接通过 `dsh_status` 查看结果；系统不会将通知转给其他线程。已经尝试过入队的事件继续按原投递记录核对，不能按空白线程处理。
 
-[双会话实机记录与证据边界](doc/codex-wake-validation.md)
+
+- dsh_start、dsh_send 通过 SDK 的 _meta.threadId 绑定目标线程。没有来源的 run 不创建回投，仍可查询状态。dsh_continue 与 dsh_resolve_delivery 校验原线程。
+- 等待审批、接手、跟踪异常和自查未解决分别去重。取消、异常和正常完成共用每个 run 唯一的 :end，正文区分原因。已登记的接手请求不会仅凭内部续轮自动作废。提醒只携带固定模板和事件标记，Codex 应读取 dsh_status 核对原报告。
+- 发送前保存 client_id，调用 thread/queue/add。按 thread/read 的用户消息和 thread/queue/list 中的原项复查，核对线程、事件标记和客户端 ID。队列项需要恢复时按原 ID 启动。handled 只表明 Codex 轮次已完成。
+- 两边都未命中时保持 delivery_unknown 并退避查询。禁止按超时自动重发。操作员核对后才可通过 dsh_resolve_delivery 明确确认或重试，重试可能产生重复消息。
+
+[双会话验证记录与证据边界](doc/codex-wake-validation.md)

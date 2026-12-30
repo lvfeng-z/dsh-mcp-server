@@ -151,10 +151,17 @@ export class GatewayFixture {
   }
 
   async listen(): Promise<void> {
-    await new Promise<void>((resolve, reject) => {
-      this.server.once('error', reject);
-      this.server.listen(0, '127.0.0.1', () => resolve());
-    });
+    for (;;) {
+      await new Promise<void>((resolve, reject) => {
+        this.server.once('error', reject);
+        this.server.listen(0, '127.0.0.1', () => resolve());
+      });
+      const port = (this.server.address() as AddressInfo).port;
+      // fetch() refuses a fixed set of well-known ports outright ("bad port");
+      // this host's 1024-based dynamic range can hand one out, so rebind.
+      if (!BAD_PORTS.has(port)) return;
+      await new Promise<void>(resolve => this.server.close(() => resolve()));
+    }
   }
 
   get baseUrl(): string {
@@ -183,6 +190,7 @@ export class GatewayFixture {
   }
 
   close(): Promise<void> {
+    this.rootReport=undefined;
     return new Promise<void>(resolve => {
       // Destroy pooled keep-alive sockets so close() never waits out the
       // server's keepAliveTimeout and the test process can exit promptly.
@@ -234,6 +242,9 @@ export class GatewayFixture {
     answer.resolve();
     return true;
   }
+
+  // Tests opt into a real staged receipt when their simulated root accepts the task.
+  rootReport?: (sid:string,summary:string,append:(type:string,data:unknown)=>void)=>void;
 
   private emit(session: FixtureLifecycleSession, type: string, data: unknown): void {
     session.cursor += 1;
@@ -389,7 +400,8 @@ export class GatewayFixture {
     void (async () => {
       await sleep(startDelay);
       if (session.abortedByCancel || session.queue.length === 0) return;
-      session.queue.shift();
+      const input=session.queue.shift()!;
+      this.emit(session,'user/message',{source:{kind:'user',rpcId:input.id},content:input.content});
       session.running = true;
       session.changeCounter += 1;
       this.emit(session, 'turn/start', {});
@@ -407,6 +419,8 @@ export class GatewayFixture {
       session.changeCounter += 1;
       await sleep(pace);
       if (session.abortedByCancel) return;
+      if ((script.reasonKind??'completed')==='completed')
+        this.rootReport?.(session.id,script.finalText??'DONE',(type,data)=>this.emit(session,type,data));
       this.emit(session, 'turn/end', { reason: { kind: script.reasonKind ?? 'completed' } });
       session.running = false;
       session.changeCounter += 1;
@@ -723,6 +737,9 @@ function isLoopbackHost(host: string): boolean {
   const bare = host.replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
   return bare === '127.0.0.1' || bare === 'localhost' || bare === '::1';
 }
+
+/** Ports undici's fetch rejects before any connection ("bad port" blocklist). */
+const BAD_PORTS = new Set([1,7,9,11,13,15,17,19,20,21,22,23,25,37,42,43,53,69,77,79,87,95,101,102,103,104,109,110,111,113,115,119,123,135,137,138,139,143,161,179,389,427,465,512,513,514,515,540,548,554,556,563,587,601,636,989,990,993,995,1719,1720,1723,2049,3659,4045,5060,5061,6000,6566,6665,6666,6667,6668,6669,6697,10080]);
 
 /** Start a fixture with defaults suitable for one test case. */
 export async function startGatewayFixture(options: FixtureOptions): Promise<GatewayFixture> {

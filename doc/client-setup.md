@@ -1,6 +1,6 @@
 # Windows 上将 DSH Web 接入 Codex
 
-使用普通用户 PowerShell，在仓库根目录执行。以下步骤用于首次安装。已有共享服务时先检查现有登录任务和端口，避免重复注册。升级前备份原配置、用户环境变量、任务定义及状态库。保留同一 state_dir 和持久线程。
+使用普通用户 PowerShell，在仓库根目录执行。以下步骤用于首次安装。已有共享服务时先检查现有登录任务和端口，避免重复注册。升级前备份原配置、用户环境变量、任务定义及状态库。同版本恢复沿用原目录。显式报告新版必须另设专用空 state_dir，旧实例由操作员手动接管。
 
 ## 接入 MCP
 
@@ -16,11 +16,12 @@ $cfg = Join-Path $env:USERPROFILE '.dsh-mcp-server\config.json'
 $bridge = Join-Path (Split-Path $cfg) 'codex-bridge'
 ```
 
-创建配置目录和上述 JSON 文件，按实际用户和工作区替换路径。已有配置仅合并必要字段，保留认证、模型及状态目录。需要认证时按 Web 实例设置 gateway.token_file 或 host_file。仅连接可信本机客户端，能访问 WebSocket 的进程可以操作会话。
+创建配置目录和上述 JSON 文件，按实际用户和工作区替换路径。使用新版独立配置文件，保留授权目录和模型选择。需要认证时按 Web 实例设置 gateway.token_file 或 host_file。仅连接可信本机客户端，能访问 WebSocket 的进程可以操作会话。
 
 ```json
 {
   "mode": "attach",
+  "state_dir": "C:/Users/USER/.dsh-mcp-server/explicit-v2",
   "dsh_home": "C:/Users/USER/.dsh",
   "gateway": {"base_url": "http://127.0.0.1:3080"},
   "allowed_workspaces": ["D:/code/project"],
@@ -35,10 +36,21 @@ $bridge = Join-Path (Split-Path $cfg) 'codex-bridge'
 $cli = Join-Path (Get-AppxPackage OpenAI.Codex | Select-Object -First 1).InstallLocation 'app\resources\codex.exe'
 & $cli mcp add dsh -- $node $entry serve --stdio --config $cfg
 powershell.exe -NoProfile -File $scriptPath -NodeExe $node -ConfigPath $cfg -CheckOnly
-& $cli queue --help
 ```
 
-确认 CLI 支持 queue 的 --remote、--thread 和 --resume。只需手动查询时省略 codex_wake_url 和以下自启步骤。旧 spawn 模式见 [README](../README.md)。
+## 显式报告与监听器
+
+在隔离配置中先启动 DSH Web，选用有权限的主会话。将 **服务名 dsh** 注册到 DSH 的 MCP 客户端，使用 stdio 启动下表的 reports。由 DSH 管理该子进程，单独在终端启动一个没有客户端连接的 reports 无法提供有效服务。Codex 端按前文注册 serve。三个进程共用同一份新版配置和状态目录。
+
+| 入口 | 命令 |
+| --- | --- |
+| DSH 主会话报告工具 | `node dist/cli.js reports --config PATH` |
+| 监听器 | `node dist/cli.js watch --config PATH` |
+| Codex 工具服务 | `node dist/cli.js serve --stdio --config PATH` |
+
+watch 需要 codex_wake_url。请使用支持 thread/queue/add、list、start 和 thread/read 的本机 Codex App Server。脚本仍用 Codex CLI 启动 App Server。新委派检查 reports 与 watch 的 30 秒心跳。若不可用，先检查 Web 是否已加载 dsh 服务及其 report、register_wait、report_status 工具，再检查 watch 和配置。若 DSH 使用的服务名不匹配，主历史核验会失败。
+
+提交后主会话须核对 run_id 和业务 report_id。工具返回回执仅表示暂存。report_status 可查核验。无回执的提交使用相同 report_id 和参数最多重试两次。用户审批在 Web 处理。工作区采用单独的新目录，禁止加载旧版库。切回原版时使用原配置和原库，保留新目录中的 attach.sqlite 与投递证据。
 
 ## 登录自启与桌面连接
 

@@ -1,13 +1,5 @@
-/**
- * Attach-mode task management: every tool call maps onto the Web DSH gateway
- * (plan §5.3/§6). No runtime process is ever spawned; the only write-capable
- * database is the new thin `attach.sqlite`, while the legacy `tasks.sqlite`
- * stays read-only (§5.6).
- *
- * A run starts after the pre-prompt cursor. Parent turn endings are terminal
- * only after the run's delegated work has reported back and its continuation
- * has reached a turn ending.
- */
+import { project, details, review, complete, instructions, resumeRun, requireServices, fault } from '../reports.js';
+/** Explicit attach runs follow the root journal until a verified report closes its own turn. */
 
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -18,7 +10,7 @@ import { GatewayError, isGatewayError } from '../gateway/errors.js';
 import { readModelCatalog } from '../gateway/models.js';
 import { defaultHostFile, pidAlive, readWebHostInfo } from '../gateway/token-file.js';
 import { containsPath, directory, type AttachProfile, type ServiceConfig } from '../config.js';
-import { AttachStore, LegacyTaskReader, isTerminalState, type AttachRunRecord, type AttachRunState, type AttachSessionRecord } from '../store/attach-store.js';
+import { AttachStore, isTerminalState, type AttachRunRecord, type AttachRunState, type AttachSessionRecord } from '../store/attach-store.js';
 import { ModelSwitchCoordinator, resolveTargetModel } from './model-switch.js';
 
 /** Pinned user-facing copy (plan §5.3 定稿文案, 逐字). */
@@ -28,7 +20,6 @@ const HINT_BY_CODE: Record<string, string> = {
   gateway_unreachable: '连不上 Web DSH（127.0.0.1:3080）。请先启动：dsh --profile web',
   token_unavailable: 'Web DSH 没有发布连接凭据。请用 dsh --profile web 正常启动，或在配置 gateway.token_file 指向的文件里写入启动网址中的 token。',
   second_dsh_instance: '另一个 DSH 进程占用了这个会话。请停掉它（如旧的 daemon：node dist/cli.js daemon stop）后重试。',
-  legacy_session: '请在 Web GUI 中打开该会话继续',
 };
 export function hintForCode(code: string): string | undefined {
   return HINT_BY_CODE[code];
@@ -43,8 +34,8 @@ export function sessionTitle(task: string): string {
 /** `turn/end.reason.kind` → run terminal state (§6, 风险4 薄层口径). */
 export function terminalFromReason(kind: string, cancelledByUs: boolean): { state: AttachRunState; finish_reason?: string; error?: string } {
   switch (kind) {
-    case 'completed': return { state: 'completed', finish_reason: 'completed' };
-    case 'max-tokens': return { state: 'completed', finish_reason: 'max-tokens' };
+    case 'completed': return { state: 'running' };
+    case 'max-tokens': return { state: 'interrupted', finish_reason: 'max-tokens' };
     case 'error': return { state: 'failed', finish_reason: 'error' };
     case 'blocked': return { state: 'failed', finish_reason: 'blocked' };
     case 'aborted': return cancelledByUs
@@ -56,7 +47,18 @@ export function terminalFromReason(kind: string, cancelledByUs: boolean): { stat
 }
 
 type Run = AttachRunRecord & { session: AttachSessionRecord };
+function newProgress(): DelegationProgress {
+  return {
+    children: new Set(), pendingSettlements: new Set(),
+    names: new Map(), calls: new Map(), delivered: new Set(),
+  };
+}
+
 interface DelegationProgress {
+  parent?: 'idle' | 'started';
+  readonly names: Map<string, string>;
+  readonly calls: Map<string, string>;
+  readonly delivered: Set<string>;
   readonly children: Set<string>;
   readonly pendingSettlements: Set<string>;
 }
@@ -90,9 +92,9 @@ function extractMessageText(record: SessionHistoryRecord): string | undefined {
 }
 
 interface ListEntry {
+  tracking?: unknown;
   session_id: string;
   mode: 'attach' | 'spawn';
-  legacy?: boolean;
   state: AttachRunState | 'unknown';
   workspace: string;
   updated_at?: string;
@@ -113,9 +115,6 @@ export class AttachTaskManager {
   private readonly cancelRequested = new Set<string>();
   private readonly absorbedSeq = new Map<string, number>();
   private readonly delegated = new Map<string, DelegationProgress>();
-  private readonly checkedCompletion = new Set<string>();
-  private legacy?: LegacyTaskReader;
-  private legacyFailed = false;
 
   constructor(readonly config: ServiceConfig, private readonly client: GatewayClient, private readonly store: AttachStore, watching = false) {
     this.switcher = new ModelSwitchCoordinator(client, store);
@@ -156,23 +155,13 @@ export class AttachTaskManager {
     return this.config.attach_profiles[name];
   }
 
-  private getLegacy(): LegacyTaskReader | undefined {
-    if (this.legacy !== undefined || this.legacyFailed) return this.legacy;
-    const path = join(this.config.state_dir, 'tasks.sqlite');
-    if (!existsSync(path)) { this.legacyFailed = true; return undefined; }
-    try { this.legacy = new LegacyTaskReader(path); }
-    catch (error) { this.legacyFailed = true; console.error('Legacy task database is not readable:', error instanceof Error ? error.message : error); }
-    return this.legacy;
-  }
 
-  closeResources(): void { this.legacy?.close(); }
+  closeResources(): void {}
 
   private requireSession(sessionId: string): AttachSessionRecord {
-    const session = this.sessions.get(sessionId);
+    const session = this.sessions.get(sessionId)??this.store.loadSessions().find(item=>item.session_id===sessionId);
+    if(session)this.sessions.set(sessionId,session);
     if (session === undefined) {
-      if (this.getLegacy()?.isLegacySession(sessionId)) {
-        throw new GatewayError('legacy_session', `Session ${sessionId} belongs to the retired spawn mode and is read-only`, { session_id: sessionId });
-      }
       throw new GatewayError('session_missing', `Unknown session: ${sessionId}`, { session_id: sessionId });
     }
     this.authorize(session.workspace);
@@ -180,7 +169,13 @@ export class AttachTaskManager {
   }
 
   private requireRun(runId: string, sessionId?: string): Run {
-    const run = this.runs.get(runId);
+    const cached = this.runs.get(runId);
+    const saved=cached?undefined:this.store.getRun(runId);
+    if(saved&&!this.sessions.has(saved.session_id)){
+      const session=this.store.loadSessions().find(item=>item.session_id===saved.session_id);
+      if(session)this.sessions.set(session.session_id,session);
+    }
+    const run=cached??(saved&&this.registerRun(saved));
     if (run === undefined) throw new GatewayError('run_missing', `Unknown run: ${runId}`, { run_id: runId });
     this.authorize(run.session.workspace);
     if (sessionId !== undefined && run.session_id !== sessionId) throw new GatewayError('run_missing', `Run ${runId} does not belong to session ${sessionId}`, { run_id: runId, session_id: sessionId });
@@ -189,9 +184,10 @@ export class AttachTaskManager {
 
   // A watcher or a second stdio client can have observed turn/end in the meantime.
   private refreshTerminal(run: Run): Run {
-    if (!isTerminalState(run.state)) {
-      const persisted = this.store.getRun(run.run_id);
-      if (persisted && isTerminalState(persisted.state)) Object.assign(run, persisted);
+    const persisted = this.store.getRun(run.run_id);
+    if (persisted && (isTerminalState(persisted.state) || isTerminalState(run.state)||persisted.state==='cancelling')) {
+      Object.assign(run, persisted);
+      if (isTerminalState(run.state)) this.delegated.delete(run.run_id);
     }
     return run;
   }
@@ -201,9 +197,8 @@ export class AttachTaskManager {
   }
 
   private lastRun(sessionId: string): Run | undefined {
-    const list = this.runsBySession.get(sessionId);
-    const last = list?.at(-1);
-    return last && this.refreshTerminal(last);
+    const last=this.store.lastRun(sessionId);
+    return last&&this.requireRun(last.run_id,sessionId);
   }
 
   private findDuplicate(requestId: string | undefined, signature: string, lookup: (runId: string) => Run | undefined): Run | undefined {
@@ -211,14 +206,32 @@ export class AttachTaskManager {
     const inFlight = this.requests.get(requestId);
     if (inFlight !== undefined) {
       if (inFlight.signature !== signature) throw new GatewayError('request_conflict', `Request ID already used for different input: ${requestId}`, { request_id: requestId });
-      return inFlight.run;
+      return this.refreshTerminal(inFlight.run);
     }
     const stored = this.store.getRequest(requestId);
     if (stored === undefined) return undefined;
     if (stored.signature !== signature) throw new GatewayError('request_conflict', `Request ID already used for different input: ${requestId}`, { request_id: requestId });
     const run = lookup(stored.run_id);
     if (run === undefined) throw new GatewayError('request_conflict', `Request ID ${requestId} maps to a missing run`, { request_id: requestId });
-    return run;
+    return this.refreshTerminal(run);
+  }
+
+  private hasOutstanding(id: string): boolean {
+    const progress = this.delegated.get(id);
+    return !!(progress?.children.size || progress?.pendingSettlements.size);
+  }
+
+  private tracking(run: Run) {
+    const progress = this.delegated.get(run.run_id);
+    const cached=progress?undefined:details(this.store.db,run.run_id).tracking;
+    if(!progress&&cached)return {...cached,terminal:isTerminalState(run.state),parent_turn:isTerminalState(run.state)?'idle':cached.parent_turn};
+    return {
+      terminal: isTerminalState(run.state),
+      parent_turn: run.end_cursor !== undefined ? 'idle' : progress?.parent ?? 'unknown',
+      unsettled_children: [...progress?.children ?? []],
+      delivered_start_unknown: [...progress?.delivered ?? []],
+      pending_settlements: [...progress?.pendingSettlements ?? []],
+    };
   }
 
   private snapshot(run: Run): Record<string, unknown> {
@@ -229,6 +242,8 @@ export class AttachTaskManager {
       mode: 'attach',
       ...(this.config.codex_wake_url ? { wake: this.store.originFor(run.run_id) ? 'registered' : 'missing_thread_id' } : {}),
       state: run.state,
+      tracking: this.tracking(run),
+      ...details(this.store.db,run.run_id),
       workspace: run.session.workspace,
       execution_profile: run.session.profile_name,
       gui_url: this.guiUrl(),
@@ -307,11 +322,16 @@ export class AttachTaskManager {
     model?: { provider?: string; model?: string },
     originThread?: string,
   ): Promise<Record<string, unknown>> {
+    requireServices(this.store);
     const workspace = this.workspace(workspacePath);
     const profile = this.profile(profileName);
     const signature = digest(['start', workspace, task, profileName, model?.provider ?? '', model?.model ?? '', ...(originThread ? [originThread] : [])]);
-    const duplicate = this.findDuplicate(requestId, signature, runId => this.runs.get(runId));
-    if (duplicate !== undefined) return this.snapshot(duplicate);
+    const duplicate = this.findDuplicate(requestId, signature, runId => this.requireRun(runId));
+    if(duplicate){
+      const pending=this.store.db.prepare("SELECT * FROM prompts WHERE run_id=? AND reason='initial' AND phase='sending'").get(duplicate.run_id);
+      if(pending&&!isTerminalState(duplicate.state))await resumeRun(this.store,this.client,duplicate,String(pending.request),String(pending.body),'initial',duplicate.start_cursor);
+      return this.snapshot(duplicate);
+    }
     if (/^\s*\//.test(task)) throw new GatewayError('task_rejected', 'Submit task text; native slash commands are managed by the server', {});
     const target = resolveTargetModel(profile, model?.provider, model?.model);
     await this.recoverPendingModelSwitches();
@@ -348,10 +368,10 @@ export class AttachTaskManager {
       start_cursor: stateBefore.cursor, model: target?.model, started_at: now(), updated_at: now(),
     };
     const finalRequestId = requestId ?? id('req');
-    await this.client.prompt({ requestId: finalRequestId, sessionId, mode: 'queue', content: [{ type: 'text', text: task }] });
     const stored: AttachRunRecord = { ...run, origin_thread: originThread, updated_at: now() };
     const requestRecord = { request_id: finalRequestId, signature, run_id: runId };
-    this.store.recordRun(stored, requestRecord);
+    const initial=instructions(runId,task);
+    this.store.recordRun(stored, requestRecord,initial);
     try { await this.client.renameSession({ sessionId, title: sessionTitle(task) }); }
     catch { // the title is cosmetic; a failed rename must not fail the submission
     }
@@ -360,15 +380,21 @@ export class AttachTaskManager {
     this.runs.set(runId, run);
     this.runsBySession.set(sessionId, [...(this.runsBySession.get(sessionId) ?? []), run]);
     this.absorbedSeq.set(runId, run.start_cursor);
+    await resumeRun(this.store,this.client,stored,finalRequestId,initial,'initial',run.start_cursor);
     return this.snapshot(run);
   }
 
   async send(sessionId: string, message: string, requestId?: string, model?: { provider?: string; model?: string }, originThread?: string): Promise<Record<string, unknown>> {
+    requireServices(this.store);
     const session = this.requireSession(sessionId);
     const profile = this.profile(session.profile_name);
     const signature = digest(['send', sessionId, message, model?.provider ?? '', model?.model ?? '', ...(originThread ? [originThread] : [])]);
-    const duplicate = this.findDuplicate(requestId, signature, runId => this.runs.get(runId));
-    if (duplicate !== undefined) return this.snapshot(duplicate);
+    const duplicate = this.findDuplicate(requestId, signature, runId => this.requireRun(runId));
+    if(duplicate){
+      const pending=this.store.db.prepare("SELECT * FROM prompts WHERE run_id=? AND reason='initial' AND phase='sending'").get(duplicate.run_id);
+      if(pending&&!isTerminalState(duplicate.state))await resumeRun(this.store,this.client,duplicate,String(pending.request),String(pending.body),'initial',duplicate.start_cursor);
+      return this.snapshot(duplicate);
+    }
     if (/^\s*\//.test(message)) throw new GatewayError('task_rejected', 'Submit task text; native slash commands are managed by the server', {});
     const target = resolveTargetModel(profile, model?.provider, model?.model);
     await this.recoverPendingModelSwitches();
@@ -378,11 +404,11 @@ export class AttachTaskManager {
       await this.status(sessionId, previous.run_id);
       const current = this.store.getRun(previous.run_id);
       if (!current || !isTerminalState(current.state)) {
-        throw new GatewayError('busy', `Session busy: ${sessionId}`, { session_id: sessionId });
+        throw new GatewayError('busy', `Session busy: ${sessionId}; use dsh_continue for ${previous.run_id}`, { session_id: sessionId,run_id:previous.run_id });
       }
     }
     const state = await this.client.state({ sessionId });
-    if (state.running || (state.queue?.length ?? 0) > 0 || state.pendingInput.length > 0) {
+    if (state.running || state.queue?.length !== 0 || state.pendingInput.length > 0) {
       throw new GatewayError('busy', `Session busy: ${sessionId}`, { session_id: sessionId });
     }
     const runId = id('run');
@@ -396,31 +422,72 @@ export class AttachTaskManager {
       });
     }
     const finalRequestId = requestId ?? id('req');
-    await this.client.prompt({ requestId: finalRequestId, sessionId, mode: 'queue', content: [{ type: 'text', text: message }] });
     const stored: AttachRunRecord = { ...run, origin_thread: originThread, updated_at: now() };
     const requestRecord = { request_id: finalRequestId, signature, run_id: runId };
-    this.store.recordRun(stored, requestRecord);
+    const initial=instructions(runId,message);
+    this.store.recordRun(stored, requestRecord,initial);
     this.requests.set(finalRequestId, { signature, run });
     this.requestByRun.set(runId, finalRequestId);
     this.runs.set(runId, run);
     this.runsBySession.set(sessionId, [...(this.runsBySession.get(sessionId) ?? []), run]);
     this.absorbedSeq.set(runId, run.start_cursor);
+    await resumeRun(this.store,this.client,stored,finalRequestId,initial,'initial',run.start_cursor);
     return this.snapshot(run);
   }
 
+  async resolveDelivery(event:string,action:'confirm'|'retry',note:string,thread?:string) {
+    const db=this.store.db;
+    const pending=()=>db.prepare("SELECT o.*,r.thread_id,t.session_id FROM wake_outbox o JOIN wake_routes r USING(run_id) JOIN runs t USING(run_id) WHERE event_id=? AND phase='delivery_unknown'").get(event);
+    const row=pending();
+    if(!row||!thread||row.thread_id!==thread)throw Error('No matching unknown delivery');
+    if(action==='retry'){
+      const {Desktop,receipt}=await import('../codex-delivery.js');
+      const target=new Desktop(this.config.codex_wake_url!);
+      const item=row as unknown as import('../store/wake-store.js').Delivery;
+      if(receipt(await target.read(thread),item)||await target.queued(item)||receipt(await target.read(thread),item))
+        throw Error('Existing delivery found');
+    }
+    return this.store.transaction(()=>{
+      if(pending()?.updated_at!==row.updated_at)throw Error('Delivery changed');
+      db.prepare('INSERT INTO decisions VALUES(?,?,?,?,?)').run(event,Date.now(),action,thread,note);
+      db.prepare('UPDATE wake_outbox SET phase=?,updated_at=? WHERE event_id=?').run(action==='retry'?'pending':'confirmed',Date.now(),event);
+      return {event_id:event,action};
+    });
+  }
+
+  async continueRun(id:string, requestId:string, message:string, thread?:string, waitId?:string) {
+    const run=this.requireRun(id);
+    if(this.store.originFor(id)!==thread)throw Error('Wrong origin thread');
+    await this.status(run.session_id,id);
+    const info=details(this.store.db,id);
+    const reason=waitId?'callback:'+waitId:'continue';
+    if(waitId && !this.store.db.prepare('SELECT 1 FROM prompts WHERE request=? AND run_id=?').get(requestId,id)
+      && (info.waiting_external?.source!=='callback'||info.waiting_external.external_id!==waitId))
+      throw Error('Unknown or expired wait');
+    return resumeRun(this.store,this.client,run,requestId,message,reason,info.observed_cursor??run.start_cursor);
+  }
+
+  async checkIdle(id:string) {
+    const run=this.requireRun(id);
+    const state=await this.client.state({sessionId:run.session_id});
+    if(!this.delegated.has(id)&&!isTerminalState(run.state))await this.events(run.session_id,id,run.start_cursor,1);
+    await review(this.store,this.client,run,state,this.tracking(run),this.absorbedSeq.get(id)??run.start_cursor);
+  }
+
   async status(sessionId: string, runId?: string): Promise<Record<string, unknown>> {
-    const legacySummary = this.legacySummary(sessionId);
-    if (legacySummary !== undefined) return legacySummary;
     const session = this.requireSession(sessionId);
     const run = runId === undefined ? this.lastRun(sessionId) : this.requireRun(runId, sessionId);
     if (run === undefined) throw new GatewayError('run_missing', `Session ${sessionId} has no run yet`, { session_id: sessionId });
-    await this.recoverCompleted(run);
     let pending: string[] = [];
     if (!isTerminalState(run.state)) {
       const state = await this.client.state({ sessionId });
       await this.events(sessionId, run.run_id, this.absorbedSeq.get(run.run_id) ?? run.start_cursor, 1);
       this.absorbState(run, state);
-      if (!isTerminalState(run.state)) pending = [...state.pendingInput];
+      if (!isTerminalState(run.state)){
+        pending = [...state.pendingInput];
+        this.store.db.prepare("UPDATE progress SET details=json_set(details,'$.parent_running',json(?),'$.parent_queue',?, '$.pending',json(?),'$.sample_cursor',?) WHERE run_id=? AND seq=?")
+          .run(JSON.stringify(state.running),state.queue?.length??null,JSON.stringify(pending),state.cursor,run.run_id,state.cursor);
+      }
     }
     return {
       ...this.snapshot(run),
@@ -434,10 +501,10 @@ export class AttachTaskManager {
     const run = runId === undefined ? this.lastRun(sessionId) : this.requireRun(runId, sessionId);
     if (run === undefined) throw new GatewayError('run_missing', `Session ${sessionId} has no run yet`, { session_id: sessionId });
     void session;
-    const taskCursor = isTerminalState(run.state) ? undefined : this.absorbedSeq.get(run.run_id) ?? run.start_cursor;
+    const taskCursor = isTerminalState(run.state) ? undefined : run.start_cursor;
     const { collected, exhausted } = await this.readHistory(sessionId, cursor, taskCursor);
     this.absorbRecords(run, collected);
-    const afterCursor = collected.filter(record => record.seq > cursor);
+    const afterCursor = collected.filter(record => record.seq > Math.max(cursor,run.start_cursor) && (run.end_cursor===undefined || record.seq<=run.end_cursor));
     const page = afterCursor.slice(0, limit);
     return {
       session_id: sessionId,
@@ -470,39 +537,12 @@ export class AttachTaskManager {
     return { collected, exhausted };
   }
 
-  /** Repair a legacy completion only when the same delegated task has since closed. */
-  private async recoverCompleted(run: Run): Promise<void> {
-    const oldEnd = run.end_cursor;
-    if (run.state !== 'completed' || oldEnd === undefined || this.checkedCompletion.has(run.run_id)) return;
-    let records: SessionHistoryRecord[];
-    try {
-      ({ collected: records } = await this.readHistory(run.session_id, run.start_cursor, run.start_cursor));
-    } catch (error) {
-      if (isGatewayError(error)) return; // A stored completion remains readable offline.
-      throw error;
-    }
-    const nextStart = this.store.nextRunStart(run);
-    const replay = records.filter(record => record.seq > run.start_cursor && (nextStart === undefined || record.seq <= nextStart));
-    if (replay[0]?.seq !== run.start_cursor + 1 || !replay.some(record => record.seq === oldEnd && record.type === 'turn/end')) return;
-
-    const candidate = this.projectRecords(
-      { ...run, state: 'running', end_cursor: undefined, finish_reason: undefined, result: undefined, error: undefined },
-      replay,
-      run.start_cursor,
-      { children: new Set(), pendingSettlements: new Set() },
-      oldEnd,
-    ).run;
-    const end = candidate.end_cursor;
-    if (end === undefined) return;
-    if (end > oldEnd) this.store.recoverCompletion(candidate, oldEnd);
-    const stored = this.store.getRun(run.run_id);
-    if (stored) Object.assign(run, stored);
-    this.checkedCompletion.add(run.run_id);
-  }
-
   async wait(runId: string, timeoutMs = 5_000): Promise<Record<string, unknown>> {
     const run = this.requireRun(runId);
-    await this.recoverCompleted(run);
+    if (!isTerminalState(run.state)) await this.status(run.session_id,runId);
+    const current=details(this.store.db,runId);
+    if(current.report_state==='handoff'||current.waiting_external||current.tracking_fault||current.review_state==='review_unresolved'||current.unassigned)
+      return {...this.snapshot(run),timed_out:false};
     const deadline = Date.now() + Math.min(timeoutMs, 25_000);
     // A call that observes awaiting_user for the first time returns promptly so
     // the caller can present the question; a repeated call after the user
@@ -516,24 +556,57 @@ export class AttachTaskManager {
       if (outcome.kind === 'wire-timeout') break;
       // Parent idle can be stable while children run. Follow the parent journal
       // for settlement and continuation instead of repeatedly waiting for idle.
-      if (!this.delegated.has(runId)) continue;
+      if (status.report_state==='handoff'||status.waiting_external||status.tracking_fault||status.review_state==='review_unresolved'||status.unassigned) break;
       if (outcome.value.reason !== 'idle') continue;
+      if(!this.hasOutstanding(runId)){
+        await new Promise(resolve=>setTimeout(resolve,Math.min(200,Math.max(0,deadline-Date.now()))));
+        continue;
+      }
       const remaining = deadline - Date.now();
       if (remaining <= 0 || !await this.client.waitForEvent(run.session_id, this.absorbedSeq.get(runId) ?? run.start_cursor, remaining)) break;
     }
+    const latest=details(this.store.db,runId);
     return {
       ...this.snapshot(run),
-      timed_out: !isTerminalState(run.state) && run.state !== 'awaiting_user',
+      timed_out: !isTerminalState(run.state) && run.state !== 'awaiting_user' && !latest.waiting_external && !latest.unassigned && !latest.tracking_fault && latest.report_state!=='handoff' && latest.review_state!=='review_unresolved',
     };
   }
 
-  async cancel(sessionId: string, runId?: string): Promise<Record<string, unknown>> {
-    const session = this.requireSession(sessionId);
+  async cancel(sessionId: string, runId?: string, origin?: string, acknowledgement?: string): Promise<Record<string, unknown>> {
+    this.requireSession(sessionId);
     const run = runId === undefined
       ? (this.activeRun(sessionId) ?? this.lastRun(sessionId))
       : this.requireRun(runId, sessionId);
     if (run === undefined) throw new GatewayError('no_active_run', `No matching active run on session ${sessionId}`, { session_id: sessionId });
-    if (isTerminalState(run.state)) return this.snapshot(run);
+    const routed = !!origin && this.store.originFor(run.run_id) === origin;
+    if (acknowledgement) {
+      if (!runId || !routed || this.store.getRun(run.run_id)?.state !== 'cancelled') throw Error('Invalid cancellation acknowledgement');
+      return this.store.transaction(() => {
+        const db = this.store.db;
+        const changed = db.prepare('UPDATE cancel_receipts SET confirmed=COALESCE(confirmed,?) WHERE run_id=? AND token=?')
+          .run(Date.now(), run.run_id, acknowledgement);
+        if (!changed.changes) throw Error('Invalid cancellation acknowledgement');
+        db.prepare("UPDATE wake_outbox SET phase='acknowledged',updated_at=? WHERE run_id=? AND kind='cancelled' AND phase IN ('pending','thread_unavailable')")
+          .run(Date.now(), run.run_id);
+        const phase = db.prepare("SELECT phase FROM wake_outbox WHERE run_id=? AND kind='cancelled'").get(run.run_id)?.phase;
+        return { ...this.snapshot(run), cancel_acknowledged: true, notification_phase: phase ?? 'acknowledged' };
+      });
+    }
+    if (isTerminalState(run.state)) {
+      const result = this.snapshot(run);
+      // A retry after a lost response must be able to acknowledge the original
+      // cancellation without interrupting another turn or extending its grace.
+      if (routed && run.state === 'cancelled') {
+        const previous = this.store.db.prepare(`SELECT token FROM cancel_receipts
+          WHERE run_id=? AND confirmed IS NULL ORDER BY rowid DESC LIMIT 1`).get(run.run_id);
+        if (previous) result.cancel_receipt = previous.token;
+      }
+      return result;
+    }
+    // Reserve the reply window before the gateway can emit an abort.
+    const token = routed ? randomUUID() : undefined;
+    if (token) this.store.db.prepare('INSERT INTO cancel_receipts(token,run_id,expires) VALUES(?,?,?)')
+      .run(token,run.run_id,Date.now()+30000);
     const priorState = run.state;
     this.cancelRequested.add(run.run_id);
     run.state = 'cancelling';
@@ -554,6 +627,7 @@ export class AttachTaskManager {
     if (sessionMissing) {
       // session/not-found 视为已结束 (§6 dsh_cancel)
       run.state = 'interrupted';
+      run.end_cursor=this.absorbedSeq.get(run.run_id)??run.start_cursor;
       run.error = 'session not found on the gateway; treated as ended';
       run.updated_at = now();
       this.store.updateRun(run);
@@ -570,14 +644,20 @@ export class AttachTaskManager {
     if (!isTerminalState(run.state)) {
       const state = await this.client.state({ sessionId });
       await this.events(sessionId, run.run_id, this.absorbedSeq.get(run.run_id) ?? run.start_cursor, 1);
-      if (!isTerminalState(run.state) && !this.delegated.has(run.run_id) && !state.running && (state.queue === null || state.queue.length === 0) && state.pendingInput.length === 0) {
+      if (!isTerminalState(run.state) && !this.hasOutstanding(run.run_id) && !state.running && state.queue?.length === 0 && state.pendingInput.length === 0) {
         run.state = 'cancelled';
         run.finish_reason = 'aborted';
+        run.end_cursor = this.absorbedSeq.get(run.run_id) ?? run.start_cursor;
         run.updated_at = now();
         this.store.updateRun(run);
       }
     }
-    return this.snapshot(run);
+    const snapshot = this.snapshot(run);
+    if (token && snapshot.state === 'cancelled') {
+      this.store.db.prepare('UPDATE cancel_receipts SET expires=? WHERE token=?').run(Date.now()+30000,token);
+      snapshot.cancel_receipt = token;
+    }
+    return snapshot;
   }
 
   close(sessionId: string): Record<string, unknown> {
@@ -596,22 +676,19 @@ export class AttachTaskManager {
     const path = workspace === undefined ? undefined : this.workspace(workspace);
     const allowed = (candidate: string) => this.config.allowed_workspaces.some(root => containsPath(root, candidate));
     const entries: ListEntry[] = [];
+    for(const session of this.store.loadSessions())this.sessions.set(session.session_id,session);
     for (const session of this.sessions.values()) {
       if (!allowed(session.workspace)) continue;
       const run = this.lastRun(session.session_id);
       if (run === undefined) continue;
+      try { await this.status(session.session_id, run.run_id); }
+      catch (error) { if (!isGatewayError(error)) throw error; }
       entries.push({
-        session_id: session.session_id, mode: 'attach', state: run.state, workspace: session.workspace,
+        tracking: this.tracking(run),
+        ...details(this.store.db,run.run_id),
+        run_id:run.run_id,session_id: session.session_id, mode: 'attach', state: run.state, workspace: session.workspace,
         updated_at: run.updated_at, model: run.model, finish_reason: run.finish_reason,
         closed: session.closed, execution_profile: session.profile_name,
-      });
-    }
-    for (const row of this.getLegacy()?.listSessions() ?? []) {
-      if (!allowed(row.workspace)) continue;
-      entries.push({
-        session_id: row.session_id, mode: 'spawn', legacy: true, state: row.state,
-        workspace: row.workspace, updated_at: row.updated_at === '' ? undefined : row.updated_at,
-        execution_profile: row.profile_name,
       });
     }
     try {
@@ -643,9 +720,9 @@ export class AttachTaskManager {
     if (selection?.model !== undefined && selection.model !== run.model) run.model = selection.model;
     let next = run.state;
     if (isTerminalState(run.state) || run.state === 'cancelling') {
-      // terminal states are final; cancelling resolves only through turn/end
+      // Terminal evidence always wins over an idle snapshot.
     } else if (state.pendingInput.length > 0) next = 'awaiting_user';
-    else if (state.running || this.delegated.has(run.run_id) || run.state === 'awaiting_user') next = 'running';
+    else if (state.running || this.hasOutstanding(run.run_id) || run.state === 'awaiting_user'||this.delegated.get(run.run_id)?.parent) next = 'running';
     if (next !== run.state) {
       run.state = next;
       run.updated_at = now();
@@ -656,41 +733,76 @@ export class AttachTaskManager {
   /** Fold the parent's ordered, durable delegation and continuation records. */
   private absorbRecords(run: Run, records: readonly SessionHistoryRecord[]): void {
     if (isTerminalState(this.refreshTerminal(run).state)) return;
-    const progress = this.delegated.get(run.run_id) ?? {
-      children: new Set<string>(), pendingSettlements: new Set<string>(),
-    };
-    const { changed, maxSeq } = this.projectRecords(run, records, this.absorbedSeq.get(run.run_id) ?? run.start_cursor, progress);
-    this.absorbedSeq.set(run.run_id, maxSeq);
-    if (!progress.children.size && !progress.pendingSettlements.size) this.delegated.delete(run.run_id);
-    else this.delegated.set(run.run_id, progress);
-    if (changed) {
-      run.updated_at = now();
-      this.store.updateRun(run);
-      if (run.end_cursor !== undefined) this.checkedCompletion.add(run.run_id);
-    }
+    const progress = newProgress();
+    this.store.transaction(()=>{
+      const fresh=this.store.getRun(run.run_id)!;
+      if(isTerminalState(fresh.state)){Object.assign(run,fresh);return}
+      if(Number(details(this.store.db,run.run_id).observed_cursor??0)>(records.at(-1)?.seq??run.start_cursor))return;
+      const candidate={...run,state:fresh.state,result:undefined} as Run;
+      const {maxSeq}=this.projectRecords(candidate,records,run.start_cursor,progress);
+      project(this.store,candidate,records,extractReasonKind);
+      candidate.updated_at=now();
+      if(candidate.state==='cancelled'&&fresh.state!=='cancelling')candidate.state='interrupted';
+      this.store.persist(candidate);
+      complete(this.store.db,candidate);
+      Object.assign(run,candidate);
+      this.absorbedSeq.set(run.run_id,maxSeq);
+      this.delegated.set(run.run_id,progress);
+      this.store.db.prepare("UPDATE progress SET details=json_set(details,'$.tracking',json(?)) WHERE run_id=?")
+        .run(JSON.stringify(this.tracking(run)),run.run_id);
+    });
   }
 
   private projectRecords(run: Run, records: readonly SessionHistoryRecord[], maxSeq: number,
-    progress: DelegationProgress, oldEnd?: number) {
+    progress: DelegationProgress) {
     const { children, pendingSettlements } = progress;
     let changed = false;
 
     for (const record of records) {
       if (run.end_cursor !== undefined && record.seq > run.end_cursor) break;
       if (record.seq <= maxSeq) continue;
-      if (oldEnd !== undefined && record.seq !== maxSeq + 1) break;
-      maxSeq = record.seq;
       if (record.seq <= run.start_cursor) continue;
       const type = String(record.type ?? '');
-      if (oldEnd !== undefined && record.seq > oldEnd && !this.isContinuationRecord(record, progress)) break;
+      maxSeq = record.seq;
+      if (type === 'turn/end') {
+        progress.parent = 'idle';
+        progress.calls.clear();
+      }
+      if (type === 'turn/start') progress.parent = 'started';
       if (type === 'subagent/catalog') {
         const childId = (record.data as { childId?: unknown })?.childId;
-        if (typeof childId === 'string') children.add(childId);
+        if (typeof childId === 'string') {
+          children.add(childId);
+          const { name, mode } = record.data as { name?: string; mode?: string };
+          if (name && mode === 'continuable') progress.names.set(name, childId);
+        }
+      } else if (type === 'tool/call') {
+        const call = record.data as { name?: string; callId?: string; arguments?: unknown };
+        if (call.name === 'send_message' && call.callId) {
+          let args = call.arguments;
+          if (typeof args === 'string') {
+            try { args = JSON.parse(args); } catch { continue; }
+          }
+          const agent = (args as { agent?: string })?.agent;
+          const child = agent && progress.names.get(agent);
+          if (child) progress.calls.set(call.callId, child);
+        }
+      } else if (type === 'tool/result') {
+        const { message } = record.data as { message?: { toolCallId?: string; isError?: boolean } };
+        const id = message?.toolCallId;
+        if (!id) continue;
+        const child = progress.calls.get(id);
+        progress.calls.delete(id);
+        if (child && message?.isError === false && !children.has(child)) {
+          children.add(child);
+          progress.delivered.add(child);
+        }
       } else if (type === 'agent/inbox/spliced') {
         const data = record.data as { inserted?: InboxMessage[] };
         for (const item of data.inserted ?? []) {
           const source = item.source;
           if (source?.kind === 'subagent-settled' && source.senderSessionId && children.delete(source.senderSessionId)) {
+            progress.delivered.delete(source.senderSessionId);
             pendingSettlements.add(item.id);
           }
         }
@@ -704,8 +816,8 @@ export class AttachTaskManager {
       } else if (type === 'assistant/message') {
         const text = extractMessageText(record);
         if (text !== undefined && run.result !== text) { run.result = text.slice(0, 24_000); changed = true; }
-      } else if (type === 'turn/end' && !children.size && !pendingSettlements.size) {
-        const mapped = terminalFromReason(extractReasonKind(record) ?? 'unknown', this.cancelRequested.has(run.run_id));
+      } else if (type === 'turn/end' && extractReasonKind(record) !== 'completed') {
+        const mapped = terminalFromReason(extractReasonKind(record) ?? 'unknown', this.cancelRequested.has(run.run_id)||run.state==='cancelling');
         run.state = mapped.state;
         run.finish_reason = mapped.finish_reason;
         run.error = mapped.error;
@@ -714,37 +826,5 @@ export class AttachTaskManager {
       }
     }
     return { run, changed, maxSeq };
-  }
-
-  private isContinuationRecord(record: SessionHistoryRecord, { children, pendingSettlements }: DelegationProgress): boolean {
-    if (record.type !== 'agent/inbox/spliced' && record.type !== 'user/message') return true;
-    const messages = record.type === 'user/message' ? [record.data as InboxMessage]
-      : (record.data as { inserted?: InboxMessage[] }).inserted ?? [];
-    return messages.every(({ id, source }) => {
-      if (source?.kind === 'time-context') return true;
-      if (source?.kind === 'subagent-settled') {
-        return record.type === 'user/message' ? pendingSettlements.has(id)
-          : source.senderSessionId !== undefined && children.has(source.senderSessionId);
-      }
-      return source?.kind === 'agent-message' && source.senderSessionId !== undefined && children.has(source.senderSessionId);
-    });
-  }
-
-  private legacySummary(sessionId: string): Record<string, unknown> | undefined {
-    const legacy = this.getLegacy();
-    if (legacy === undefined || !legacy.isLegacySession(sessionId)) return undefined;
-    const row = legacy.listSessions().find(entry => entry.session_id === sessionId);
-    return {
-      session_id: sessionId,
-      mode: 'spawn',
-      legacy: true,
-      state: row?.state ?? 'unknown',
-      workspace: row?.workspace,
-      execution_profile: row?.profile_name,
-      updated_at: row?.updated_at === '' ? undefined : row?.updated_at,
-      ...(row?.last_result !== undefined ? { result: row.last_result } : {}),
-      ...(row?.last_error !== undefined ? { error: row.last_error } : {}),
-      gui_url: this.guiUrl(),
-    };
   }
 }

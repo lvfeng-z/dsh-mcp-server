@@ -9,13 +9,12 @@
  *   finish_reason, actual model); DSH only knows numeric turns.
  * - `metadata`: the model-switch lease plus the default-model restore log.
  *
- * `tasks.sqlite` is never opened for writing; `LegacyTaskReader` opens it
- * read-only and keeps the old {0,1,2} user_version gate (声明15).
  */
 
+import { complete } from '../reports.js';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { mkdirSync, existsSync } from 'node:fs';
+import { join, dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { ModelSelection } from '../gateway/models.js';
 
@@ -77,17 +76,22 @@ export function isTerminalState(state: AttachRunState): boolean {
 }
 
 export class AttachStore {
-  private readonly db: DatabaseSync;
+  readonly db: DatabaseSync;
 
   constructor(path: string) {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    if (existsSync(join(dirname(path),'tasks.sqlite'))) throw Error('Use a dedicated state_dir without old tasks');
     this.db = new DatabaseSync(path, { timeout: 5_000 });
     try {
-      this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;');
       const version = Number(this.db.prepare('PRAGMA user_version').get()?.user_version);
-      if (version !== 0 && version !== 1) throw new Error(`Unsupported attach database schema: ${version}`);
+      if (version===0 && this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' LIMIT 1").get()) throw Error("Refusing unversioned state");
+      if(version===2&&!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='protocol_v2'").get())throw Error('Unrecognized v2 state');
+      if (version !== 0 && version !== 2) throw new Error(`Unsupported attach database schema: ${version}`);
+      this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;');
       this.transaction(() => {
         this.db.exec(`
+        CREATE TABLE IF NOT EXISTS protocol_v2 (id INTEGER PRIMARY KEY CHECK(id=1));
+        INSERT OR IGNORE INTO protocol_v2 VALUES(1);
         CREATE TABLE IF NOT EXISTS sessions (
           session_id TEXT PRIMARY KEY, workspace TEXT NOT NULL, profile_name TEXT NOT NULL,
           permission_mode TEXT NOT NULL, agent_preset TEXT, closed INTEGER NOT NULL DEFAULT 0,
@@ -108,19 +112,48 @@ export class AttachStore {
           run_id TEXT PRIMARY KEY REFERENCES runs(run_id), thread_id TEXT NOT NULL,
           done INTEGER NOT NULL DEFAULT 0
         );
+        CREATE TABLE IF NOT EXISTS cancel_receipts (
+          token TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES wake_routes(run_id),
+          expires INTEGER NOT NULL, confirmed INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS cancel_run ON cancel_receipts(run_id);
         CREATE TABLE IF NOT EXISTS wake_outbox (
           event_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES wake_routes(run_id),
           kind TEXT NOT NULL, phase TEXT NOT NULL DEFAULT 'pending',
-          turn_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+          client_id TEXT,queue_id TEXT,attempts INTEGER DEFAULT 0,turn_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS wait_claims(run_id TEXT REFERENCES runs,report TEXT,request TEXT,seq INTEGER,PRIMARY KEY(run_id,report));
+        CREATE UNIQUE INDEX IF NOT EXISTS open_run ON runs(session_id) WHERE end_cursor IS NULL;
+        CREATE TABLE IF NOT EXISTS attempts(
+          receipt TEXT PRIMARY KEY,run_id TEXT NOT NULL REFERENCES runs, report TEXT NOT NULL,
+          tool TEXT NOT NULL, payload TEXT NOT NULL,created INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS by_run ON attempts(run_id,report);
+        CREATE TABLE IF NOT EXISTS verified(
+          run_id TEXT NOT NULL REFERENCES runs,report TEXT NOT NULL,receipt TEXT UNIQUE REFERENCES attempts,
+          call_id TEXT NOT NULL,seq INTEGER NOT NULL,kind TEXT NOT NULL,payload TEXT NOT NULL,
+          PRIMARY KEY(run_id,report),UNIQUE(run_id,call_id));
+        CREATE UNIQUE INDEX IF NOT EXISTS one_final ON verified(run_id) WHERE kind='final';
+        CREATE TABLE IF NOT EXISTS progress(run_id TEXT PRIMARY KEY REFERENCES runs,seq INTEGER NOT NULL,
+          details TEXT NOT NULL, fault_since INTEGER, fault_key TEXT);
+        CREATE TABLE IF NOT EXISTS prompts(request TEXT PRIMARY KEY,run_id TEXT NOT NULL REFERENCES runs,
+          reason TEXT NOT NULL,body TEXT NOT NULL,base INTEGER NOT NULL,phase TEXT NOT NULL, stamp INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS services(name TEXT PRIMARY KEY, stamp INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS decisions(event_id TEXT,stamp INTEGER,action TEXT,actor TEXT,note TEXT);
+        CREATE TRIGGER IF NOT EXISTS reject_state_forgery BEFORE UPDATE ON runs
+          WHEN NEW.state='completed' AND (NEW.end_cursor IS NULL OR NEW.finish_reason IS NOT 'completed'
+           OR NOT EXISTS(SELECT 1 FROM verified WHERE run_id=NEW.run_id AND kind='final' AND seq<NEW.end_cursor))
+          BEGIN SELECT RAISE(ABORT,'final report required'); END;
+        CREATE TRIGGER IF NOT EXISTS require_terminal BEFORE INSERT ON wake_outbox
+          WHEN NEW.event_id=NEW.run_id||':end' AND NOT EXISTS(SELECT 1 FROM runs WHERE run_id=NEW.run_id AND state=NEW.kind AND end_cursor IS NOT NULL)
+          BEGIN SELECT RAISE(ABORT,'terminal evidence required'); END;
         CREATE INDEX IF NOT EXISTS wake_pending ON wake_outbox(phase,created_at);
         `);
-        this.db.exec('PRAGMA user_version=1');
+        this.db.exec('PRAGMA user_version=2');
       });
     } catch (error) { this.db.close(); throw error; }
   }
 
-  private transaction<T>(work: () => T): T {
+  transaction<T>(work: () => T): T {
     this.db.exec('BEGIN IMMEDIATE');
     try { const value = work(); this.db.exec('COMMIT'); return value; }
     catch (error) { this.db.exec('ROLLBACK'); throw error; }
@@ -128,7 +161,7 @@ export class AttachStore {
 
   loadSessions(watching = false): AttachSessionRecord[] {
     const query = watching
-      ? 'SELECT * FROM sessions WHERE session_id IN (SELECT session_id FROM runs JOIN wake_routes USING(run_id) WHERE done=0)'
+      ? 'SELECT * FROM sessions WHERE session_id IN (SELECT session_id FROM runs WHERE end_cursor IS NULL)'
       : 'SELECT * FROM sessions ORDER BY rowid';
     return this.db.prepare(query).all().map(row => ({
       session_id: String(row.session_id), workspace: String(row.workspace), profile_name: String(row.profile_name),
@@ -143,7 +176,7 @@ export class AttachStore {
 
   loadRuns(watching = false): AttachRunRecord[] {
     const query = watching
-      ? 'SELECT runs.* FROM runs JOIN wake_routes USING(run_id) WHERE done=0 ORDER BY runs.rowid'
+      ? 'SELECT * FROM runs WHERE end_cursor IS NULL ORDER BY runs.rowid'
       : 'SELECT * FROM runs ORDER BY rowid';
     return this.db.prepare(query).all().map(row => this.runFromRow(row));
   }
@@ -188,40 +221,32 @@ export class AttachStore {
     return row?.cursor == null ? undefined : Number(row.cursor);
   }
 
-  /** Compare-and-set a legacy result without changing its route or delivery receipts. */
-  recoverCompletion(run: AttachRunRecord, oldEnd: number): void {
-    const end = run.end_cursor;
-    if (end === undefined || end <= oldEnd || !isTerminalState(run.state)) return;
-    this.transaction(() => {
-      const nextStart = this.nextRunStart(run);
-      if (nextStart !== undefined && nextStart < end) return;
-      this.db.prepare(`UPDATE runs SET state=?,end_cursor=?,finish_reason=?,result=?,error=?,updated_at=?
-        WHERE run_id=? AND state='completed' AND end_cursor=?`)
-        .run(run.state, end, nullable(run.finish_reason), nullable(run.result), nullable(run.error), now(), run.run_id, oldEnd);
-    });
-  }
-
   insertSession(session: AttachSessionRecord): void {
     this.db.prepare('INSERT OR IGNORE INTO sessions (session_id,workspace,profile_name,permission_mode,agent_preset,closed,created_at) VALUES (?,?,?,?,?,?,?)')
       .run(session.session_id, session.workspace, session.profile_name, session.permission_mode, nullable(session.agent_preset), Number(session.closed ?? false), session.created_at);
   }
 
   /** Persist one accepted run plus its idempotency mapping atomically. */
-  recordRun(run: AttachRunRecord, request?: AttachRequestRecord): void {
+  recordRun(run: AttachRunRecord, request?: AttachRequestRecord, initial?: string): void {
     this.transaction(() => {
+      if(isTerminalState(run.state))throw Error('Runs must be submitted open');
       this.db.prepare('INSERT INTO runs (run_id,session_id,request_id,state,start_cursor,end_cursor,finish_reason,model,result,error,started_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')
         .run(run.run_id, run.session_id, nullable(request?.request_id), run.state, run.start_cursor, run.end_cursor == null ? null : run.end_cursor,
           nullable(run.finish_reason), nullable(run.model), nullable(run.result), nullable(run.error), run.started_at, run.updated_at);
       if (run.origin_thread) this.db.prepare('INSERT INTO wake_routes(run_id,thread_id) VALUES (?,?)').run(run.run_id, run.origin_thread);
+      if(request&&initial)this.db.prepare("INSERT INTO prompts VALUES(?,?, 'initial',?,?,'sending',?)")
+        .run(request.request_id,run.run_id,initial,run.start_cursor,Date.now()-20000);
       if (request) this.db.prepare('INSERT INTO requests (request_id,signature,run_id) VALUES (?,?,?)').run(request.request_id, request.signature, request.run_id);
     });
   }
 
   updateRun(run: AttachRunRecord): void {
-    this.transaction(() => {
+    this.transaction(() => { this.persist(run); complete(this.db,this.getRun(run.run_id)!); });
+  }
+
+  persist(run: AttachRunRecord): void {
       this.db.prepare('UPDATE runs SET state=?,end_cursor=?,finish_reason=?,model=?,result=?,error=?,updated_at=? WHERE run_id=? AND end_cursor IS NULL')
         .run(run.state, run.end_cursor == null ? null : run.end_cursor, nullable(run.finish_reason), nullable(run.model), nullable(run.result), nullable(run.error), run.updated_at, run.run_id);
-    });
   }
 
   markClosed(sessionId: string): void {
@@ -283,60 +308,6 @@ export class AttachStore {
         this.db.prepare("DELETE FROM metadata WHERE key='model_switch'").run();
       }
     });
-  }
-
-  close(): void { this.db.close(); }
-}
-
-/** What `dsh_list` needs from the legacy spawn database, read-only. */
-export interface LegacySessionSummary {
-  readonly session_id: string;
-  readonly workspace: string;
-  readonly profile_name: string;
-  readonly state: AttachRunState | 'unknown';
-  readonly updated_at: string;
-  readonly last_error?: string;
-  readonly last_result?: string;
-}
-
-/** Read-only window into the untouched spawn bookkeeping (`tasks.sqlite`). */
-export class LegacyTaskReader {
-  private readonly db: DatabaseSync;
-  private readonly hasTables: boolean;
-
-  constructor(path: string) {
-    // readOnly: the legacy database must never gain a write connection (plan §5.6).
-    this.db = new DatabaseSync(path, { readOnly: true });
-    try {
-      const version = Number(this.db.prepare('PRAGMA user_version').get()?.user_version);
-      if (version !== 0 && version !== 1 && version !== 2) throw new Error(`Unsupported task database schema: ${version}`);
-      const names = this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('sessions','runs')").all()
-        .map(row => String(row.name));
-      this.hasTables = names.includes('sessions') && names.includes('runs');
-    } catch (error) { this.db.close(); throw error; }
-  }
-
-  listSessions(): LegacySessionSummary[] {
-    if (!this.hasTables) return [];
-    const rows = this.db.prepare('SELECT * FROM sessions ORDER BY rowid').all();
-    const lastRun = this.db.prepare('SELECT * FROM runs WHERE session_id=? ORDER BY started_at DESC, rowid DESC LIMIT 1');
-    return rows.map(row => {
-      const run = lastRun.get(String(row.id)) as Record<string, unknown> | undefined;
-      return {
-        session_id: String(row.id),
-        workspace: String(row.workspace),
-        profile_name: String(row.profile_name),
-        state: run === undefined ? 'unknown' : String(run.state) as AttachRunState,
-        updated_at: run === undefined ? '' : String(run.updated_at),
-        last_error: run?.error == null ? undefined : String(run.error),
-        last_result: run?.result == null ? undefined : String(run.result),
-      };
-    });
-  }
-
-  isLegacySession(sessionId: string): boolean {
-    if (!this.hasTables) return false;
-    return this.db.prepare('SELECT 1 FROM sessions WHERE id=?').get(sessionId) !== undefined;
   }
 
   close(): void { this.db.close(); }

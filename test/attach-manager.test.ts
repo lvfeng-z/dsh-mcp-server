@@ -1,8 +1,8 @@
+import {stage} from '../src/reports.js';
+import {bind,proof} from './report-fixture.js';
 /**
  * Attach task-manager unit tests against the local fake gateway (plan 阶段3
  * 退出标准). Everything runs offline on ephemeral ports and temp directories;
- * the legacy tasks.sqlite fixtures are written by the test itself and are only
- * ever read back through the read-only reader.
  */
 
 import assert from 'node:assert/strict';
@@ -11,15 +11,15 @@ import { WakeStore, type Delivery } from '../src/store/wake-store.js';
 import { notice } from '../src/codex-delivery.js';
 import { observe, deliver } from '../src/watch.js';
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createHash } from 'node:crypto';
+
 import { GatewayClient } from '../src/gateway/client.js';
 import { GatewayError, isGatewayError } from '../src/gateway/errors.js';
 import { pidAlive } from '../src/gateway/token-file.js';
 import { loadConfig } from '../src/config.js';
-import { AttachStore, LegacyTaskReader } from '../src/store/attach-store.js';
+import { AttachStore } from '../src/store/attach-store.js';
 import { AttachTaskManager, ANSWER_IN, AWAIT_USER_HINT, hintForCode, sessionTitle, terminalFromReason } from '../src/task/attach-manager.js';
 import { startGatewayFixture, type GatewayFixture } from './gateway-fixture.js';
 
@@ -37,7 +37,7 @@ interface Harness {
   configPath: string;
   stateDir: string;
   attachDb: string;
-  legacyDb: string;
+
   client: GatewayClient;
   manager: AttachTaskManager;
   store: AttachStore;
@@ -47,7 +47,7 @@ interface Harness {
   close(): Promise<void>;
 }
 
-async function makeHarness(options: { withLegacy?: boolean } = {}): Promise<Harness> {
+async function makeHarness(): Promise<Harness> {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-mcp-attach-')));
   const fixture = await startGatewayFixture({ launchToken: 'tok', lifecycle: true, catalog: CATALOG });
   const workspace = join(root, 'workspace');
@@ -66,14 +66,14 @@ async function makeHarness(options: { withLegacy?: boolean } = {}): Promise<Harn
   const config = loadConfig(configPath);
   const client = new GatewayClient({ baseUrl: fixture.baseUrl, tokenProvider: async () => 'tok' });
   const attachDb = join(stateDir, 'attach.sqlite');
-  const legacyDb = join(stateDir, 'tasks.sqlite');
-  if (options.withLegacy === true) writeLegacyDatabase(legacyDb, workspace);
+
   const store = new AttachStore(attachDb);
+  bind(store,fixture);
   const manager = new AttachTaskManager(config, client, store);
   const store2 = new AttachStore(attachDb);
   const manager2 = new AttachTaskManager(config, client, store2);
   return {
-    root, fixture, workspace, configPath, stateDir, attachDb, legacyDb, client, manager, store, store2, manager2,
+    root, fixture, workspace, configPath, stateDir, attachDb, client, manager, store, store2, manager2,
     apiCallsBaseline: fixture.apiCalls.length,
     async close() {
       manager.closeResources();
@@ -84,23 +84,6 @@ async function makeHarness(options: { withLegacy?: boolean } = {}): Promise<Harn
       rmRf(root);
     },
   };
-}
-
-/** Old-format spawn bookkeeping exactly as schema version 2 left it. */
-function writeLegacyDatabase(path: string, workspace: string): void {
-  const db = new DatabaseSync(path);
-  db.exec(`
-  CREATE TABLE sessions (id TEXT PRIMARY KEY, workspace TEXT NOT NULL, profile_name TEXT NOT NULL, profile TEXT NOT NULL, established INTEGER NOT NULL, pruned_cursor INTEGER NOT NULL DEFAULT 0);
-  CREATE TABLE runs (id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id), state TEXT NOT NULL, submission_state TEXT NOT NULL, message_id TEXT, started_at TEXT NOT NULL, updated_at TEXT NOT NULL, finish_reason TEXT, result TEXT, error TEXT, node_version TEXT NOT NULL, dsh_version TEXT NOT NULL, input_digest TEXT);
-  INSERT INTO sessions (id, workspace, profile_name, profile, established) VALUES ('legacy-1', '${workspace.replace(/'/g, "''")}', 'default', '{}', 1);
-  INSERT INTO runs (id, session_id, state, submission_state, started_at, updated_at, node_version, dsh_version, result) VALUES ('legacy-run-1', 'legacy-1', 'completed', 'admitted', '2026-12-01T00:00:00.000Z', '2026-12-01T00:01:00.000Z', 'v26', '0.3.0', 'legacy answer');
-  `);
-  db.exec('PRAGMA user_version=2');
-  db.close();
-}
-
-function fileHash(path: string): string {
-  return createHash('sha256').update(readFileSync(path)).digest('hex');
 }
 
 /** rmSync that tolerates transient Windows AV/indexer locks on temp directories. */
@@ -145,8 +128,8 @@ test('session titles follow the [mcp] + first-40 rule with newline folding (标�
 });
 
 test('turn/end reason kinds map to run terminal states (标准6)', () => {
-  assert.deepEqual(terminalFromReason('completed', false), { state: 'completed', finish_reason: 'completed' });
-  assert.deepEqual(terminalFromReason('max-tokens', false), { state: 'completed', finish_reason: 'max-tokens' });
+  assert.deepEqual(terminalFromReason('completed', false), { state: 'running' });
+  assert.deepEqual(terminalFromReason('max-tokens', false), { state: 'interrupted', finish_reason: 'max-tokens' });
   assert.deepEqual(terminalFromReason('error', false), { state: 'failed', finish_reason: 'error' });
   assert.deepEqual(terminalFromReason('blocked', false), { state: 'failed', finish_reason: 'blocked' });
   assert.deepEqual(terminalFromReason('aborted', true), { state: 'cancelled', finish_reason: 'aborted' });
@@ -159,7 +142,6 @@ test('pinned user-facing copy appears verbatim (标准8)', () => {
   assert.equal(hintForCode('gateway_unreachable'), '连不上 Web DSH（127.0.0.1:3080）。请先启动：dsh --profile web');
   assert.equal(hintForCode('token_unavailable'), 'Web DSH 没有发布连接凭据。请用 dsh --profile web 正常启动，或在配置 gateway.token_file 指向的文件里写入启动网址中的 token。');
   assert.equal(hintForCode('second_dsh_instance'), '另一个 DSH 进程占用了这个会话。请停掉它（如旧的 daemon：node dist/cli.js daemon stop）后重试。');
-  assert.equal(hintForCode('legacy_session'), '请在 Web GUI 中打开该会话继续');
   assert.equal(ANSWER_IN, 'web-gui');
 });
 
@@ -256,37 +238,6 @@ test('events cursor continues across pages (标准3)', async () => {
   } finally { await h.close(); }
 });
 
-test('legacy sessions merge into dsh_list read-only and reject dsh_send (标准4/10)', async () => {
-  const h = await makeHarness({ withLegacy: true });
-  try {
-    const before = fileHash(h.legacyDb);
-    assert.equal(existsSync(`${h.legacyDb}-wal`), false);
-    const listing = await h.manager.list();
-    const sessions = listing.sessions as { session_id: string; mode: string; state: string }[];
-    const legacy = sessions.find(entry => entry.session_id === 'legacy-1');
-    assert.ok(legacy, 'legacy session missing from dsh_list');
-    assert.equal(legacy.mode, 'spawn');
-    assert.equal(legacy.state, 'completed');
-    const error = await rejectsCode(h.manager.send('legacy-1', 'hello'), 'legacy_session');
-    assert.match(String(error.message), /spawn mode/);
-    const status = await h.manager.status('legacy-1');
-    assert.equal(status.legacy, true);
-    assert.equal(status.mode, 'spawn');
-    assert.equal(status.result, 'legacy answer');
-    assert.equal(fileHash(h.legacyDb), before, 'tasks.sqlite must stay byte-identical (标准10)');
-  } finally { await h.close(); }
-});
-
-test('legacy task database with an unsupported user_version is refused (声明15)', async () => {
-  const h = await makeHarness({ withLegacy: true });
-  try {
-    const db = new DatabaseSync(h.legacyDb);
-    db.exec('PRAGMA user_version=3');
-    db.close();
-    assert.throws(() => new LegacyTaskReader(h.legacyDb), /Unsupported task database schema: 3/);
-    await rejectsCode(h.manager.status('legacy-1'), 'session_missing'); // legacy reader refused → unknown session
-  } finally { await h.close(); }
-});
 
 test('dsh_respond is the retired stub and never calls the gateway (标准5)', async () => {
   const h = await makeHarness();
@@ -454,6 +405,7 @@ test('a token-less host file yields token_unavailable through the manager', asyn
     }), 'utf8');
     const client = new GatewayClient({ baseUrl: fixture.baseUrl, hostFile });
     const store = new AttachStore(join(root, 'state', 'attach.sqlite'));
+    bind(store,fixture);
     const manager = new AttachTaskManager(loadConfig(configPath), client, store);
     try {
       const error = await rejectsCode(manager.start(workspace, 'some task'), 'token_unavailable');
@@ -494,9 +446,9 @@ test('attach store refuses unsupported schema versions and persists the restore 
       assert.equal(revived.readLease(), undefined);
     } finally { revived.close(); }
     const gated = new DatabaseSync(path);
-    gated.exec('PRAGMA user_version=2');
+    gated.exec('PRAGMA user_version=1');
     gated.close();
-    assert.throws(() => new AttachStore(path), /Unsupported attach database schema: 2/);
+    assert.throws(() => new AttachStore(path), /Unsupported attach database schema: 1/);
   } finally {
     try { store?.close(); } catch { /* closing twice must not mask the real failure */ }
     rmRf(root);
@@ -509,7 +461,7 @@ test('reason-kind scripts map every turn/end kind (标准6, end-to-end)', async 
     const cases: { script: 'error' | 'blocked' | 'max-tokens' | 'interrupted' | 'aborted'; expected: string; finish?: string }[] = [
       { script: 'error', expected: 'failed' },
       { script: 'blocked', expected: 'failed' },
-      { script: 'max-tokens', expected: 'completed', finish: 'max-tokens' },
+      { script: 'max-tokens', expected: 'interrupted', finish: 'max-tokens' },
       { script: 'interrupted', expected: 'interrupted' },
       { script: 'aborted', expected: 'interrupted' }, // aborted without our cancel
     ];
@@ -547,9 +499,6 @@ test('attach modules carry no child_process usage or spawn-path imports (标准9
     const source = await readFile(file, 'utf8');
     assert.ok(!source.includes('child_process'), `${file} must not reference child_process`);
     assert.ok(!/from ['"].*(runtime|dsh-client|task\/manager|run-session-tree)\.js['"]/.test(source), `${file} must not import spawn-path modules`);
-    if (file.endsWith('attach-store.ts')) {
-      assert.ok(source.includes('readOnly: true'), 'legacy reader must open tasks.sqlite read-only');
-    }
   }
 });
 
@@ -570,25 +519,26 @@ test('watch binds two same-workspace threads, records decision and failure once,
     for (let i=0; i<2; i++) {
       for (const id of box.active()) await observe(h.store,box,h.client,h.manager,id);
     }
-    const [decision,failure] = box.pending();
+    const [decision,failure] = box.pending().sort((a,b)=>a.thread_id.localeCompare(b.thread_id));
     assert.equal(box.pending().length,2);
     assert.equal(decision.thread_id,a);
     assert.equal(decision.kind,'awaiting_user');
     assert.equal(failure.thread_id,b);
     assert.equal(failure.kind,'failed');
+    const clients=new Map<string,string>();
     const messages: string[] = [];
     const target = {
       read: async (id:string) => ({
         id,status:{type:'idle'},turns:messages.map(t=>({id:'turn-1',status:'completed',items:[
-          {type:'userMessage',content:[{type:'text',text:t}]}
+          {type:'userMessage',clientId:clients.get(t),content:[{type:'text',text:t}]}
         ]}))
       }),
-      queue: async (event: Delivery) => { messages.push(notice(event)); },
+      queue: async (event: Delivery) => { clients.set(notice(event),event.client_id!);messages.push(notice(event)); return 'queued'; },
       queued: async () => undefined,
       startQueued: async () => { throw Error('unexpected restart'); },
     };
     assert.ok(box.move(failure,'sending'));
-    messages.push(notice(failure)); // server accepted it, watcher died before local ack
+    clients.set(notice(failure),failure.client_id!);messages.push(notice(failure)); // server accepted it, watcher died before local ack
     box.close();
     box = new WakeStore(h.attachDb);
     await deliver(box,target,box.pending().find(x=>x.event_id===failure.event_id)!);
@@ -608,10 +558,10 @@ test('watch binds two same-workspace threads, records decision and failure once,
     assert.deepEqual(box.active(),[]);
     assert.ok(box.move(last,'sending'));
     await deliver(box,target,box.pending()[0],Date.now()+61000);
-    assert.equal(messages.length,3);
-    await deliver(box,target,box.pending()[0]);
-    assert.equal(box.pending().length,0);
-    assert.equal(messages.length,3);
+    assert.equal(messages.length,2);
+    assert.equal(box.pending()[0].phase,'delivery_unknown');
+    await deliver(box,target,box.pending()[0],Date.now()+120000);
+    assert.equal(messages.length,2);
   } finally {box.close();await h.close();}
 });
 
@@ -634,16 +584,16 @@ test('watch skips absent origins, keeps offline deliveries, and restarts queued 
     const starts: string[] = [];
     const target = {
       read: async (thread:string) => ({id:thread,status:{type:'idle'},turns:[]}),
-      queued: async () => 'queued-1',
+      queued: async () => starts.length?undefined:'queued-1',
       queue: async () => { throw Error('must not enqueue a second copy'); },
       startQueued: async (_:Delivery,item:string) => {starts.push(item);},
     };
     await assert.rejects(deliver(box,{...target,read:async()=>{throw Error('offline');}},event),/offline/);
     assert.equal(box.pending()[0].phase,'pending');
     await assert.rejects(deliver(box,{...target,read:async()=>target.read('wrong')},event),/wrong_thread/);
-    await deliver(box,{...target,read:async()=>({id,status:{type:'active'},turns:[]})},event);
+    await deliver(box,{...target,queued:async()=>undefined,read:async()=>({id,status:{type:'active'},turns:[]})},event);
     assert.equal(box.pending()[0].phase,'pending');
-    await deliver(box,target,event);
+    assert.ok(box.move(event,'sending',undefined,Date.now()-60000));
     await deliver(box,target,box.pending()[0]);
     assert.deepEqual(starts,['queued-1']);
     assert.equal(box.pending()[0].phase,'accepted');
@@ -660,10 +610,11 @@ test('pending approval is deduplicated and an unanswered, undelivered reminder e
   const box = new WakeStore(h.attachDb);
   try {
     h.fixture.scriptTurn({question:true});
+    h.fixture.rootReport=undefined;
     const session = await h.manager.start(h.workspace,'pending approval','default',undefined,undefined,
       '44444444-4444-7444-8444-444444444444');
     const id=String(session.run_id);
-    await h.manager.wait(id,8000);
+    await awaitQuestion(h.fixture,String(session.session_id));
     const state=h.client.state.bind(h.client);
     h.client.state=async args=>({...await state(args),pendingInput:['approval']});
     await observe(h.store,box,h.client,h.manager,id);
@@ -779,6 +730,7 @@ for (const stopReason of ['completed', 'error', 'aborted']) {
       append('turn/start', { turn: 2 });
       append('user/message', settlement);
       append('assistant/message', { text: 'Final result after collecting child outcome' });
+      proof(h.store,runId,'Final result after collecting child outcome',append);
       append('turn/end', { turn: 2, reason: { kind: 'completed' } });
       const final = await h.manager.wait(runId, 300);
       assert.equal(final.state, 'completed');
@@ -792,9 +744,9 @@ for (const stopReason of ['completed', 'error', 'aborted']) {
   });
 }
 
-for (const legacy of [false, true]) {
-  test(legacy ? 'recover a legacy premature completion without reusing its handled wake' :
-    'four parent turns retain the original run and deliver one final wake to its Codex thread', async () => {
+{
+  test(
+    'five parent turns retain the original run and deliver one final wake to its Codex thread', async () => {
     const h = await makeHarness();
     const box = new WakeStore(h.attachDb);
     let replay: AttachTaskManager | undefined;
@@ -812,17 +764,18 @@ for (const legacy of [false, true]) {
         parent.events.push({seq: ++parent.cursor, type, data});
       };
       const delivered: string[] = [];
+      const eventClient=()=>box.pending()[0]?.client_id;
       const target = {
         read: async (id: string) => {
           assert.equal(id, origin);
           return {
             id, status: {type: 'idle'}, turns: delivered.map((message, i) => ({
               id: 'codex-turn-' + i, status: 'completed',
-              items: [{type: 'userMessage', content: [{type: 'text', text: message}]}],
+              items: [{type: 'userMessage', clientId: eventClient(), content: [{type: 'text', text: message}]}],
             })),
           };
         },
-        queue: async (event: Delivery) => { delivered.push(notice(event)); },
+        queue: async (event: Delivery) => { delivered.push(notice(event)); return 'queued'; },
         queued: async () => undefined,
         startQueued: async () => assert.fail('unexpected wake retry'),
       };
@@ -833,20 +786,28 @@ for (const legacy of [false, true]) {
         }
       };
       for (let turn = 1; turn <= 3; turn++) {
-        const child = 'owned-' + turn;
-        append('subagent/catalog', {version: 3, childId: child, mode: 'continuable'});
+        const child = turn === 2 ? 'owned-1' : 'owned-' + turn;
+        if (turn === 2) {
+          append('tool/call', {name: 'send_message', callId: 'retry', arguments: JSON.stringify({agent: 'worker1'})});
+          append('tool/result', {message: {toolCallId: 'retry', isError: false}});
+        } else {
+          append('subagent/catalog', {version: 3, childId: child, name: 'worker' + turn, mode: 'continuable'});
+        }
         append('assistant/message', {text: 'interim ' + turn});
         append('turn/end', {turn, reason: {kind: 'completed'}});
-        if (legacy && turn === 1) {
-          const row = h.store.getRun(runId)!;
-          h.store.updateRun({...row, state: 'completed', end_cursor: parent.cursor, finish_reason: 'completed', result: 'interim 1'});
-          box.observe(h.store.getRun(runId)!);
-          await drain();
-          assert.equal(delivered.length, 1);
-          assert.deepEqual(box.active(), []);
-          assert.equal((await h.manager.status(sessionId, runId)).result, 'interim 1');
-        } else if (!legacy) {
-          assert.equal((await h.manager.status(sessionId, runId)).state, 'running');
+        {
+          assert.throws(()=>h.store.updateRun({...h.store.getRun(runId)!,state:'completed',end_cursor:parent.cursor}),/final report required/);
+          const status = await h.manager.status(sessionId, runId);
+          assert.equal(status.state, 'running');
+          if (turn === 2) {
+            assert.deepEqual(status.tracking, {
+              terminal: false, parent_turn: 'idle', unsettled_children: [child],
+              delivered_start_unknown: [child], pending_settlements: [],
+            });
+            assert.deepEqual((await h.manager.events(sessionId, runId, parent.cursor)).tracking, status.tracking);
+            const sessions = (await h.manager.list()).sessions as {tracking: unknown}[];
+            assert.deepEqual(sessions[0].tracking, status.tracking);
+          }
           assert.deepEqual(box.active(), [runId]);
           await observe(h.store, box, h.client, h.manager, runId);
         }
@@ -856,11 +817,35 @@ for (const legacy of [false, true]) {
         append('turn/start', {turn: turn + 1});
         append('user/message', settlement);
       }
-      const report = 'Final acceptance report from turn 4';
+      const extra = {id: 'extra', source: {kind: 'subagent-settled', senderSessionId: 'extra-child'}};
+      append('subagent/catalog', {childId: 'extra-child'});
+      append('subagent/catalog', {childId: 'sibling'});
+      append('agent/inbox/spliced', {inserted: [extra]});
+      append('user/message', extra);
+      const sibling = {id: 'sibling-result', source: {kind: 'subagent-settled', senderSessionId: 'sibling'}};
+      append('agent/inbox/spliced', {inserted: [sibling]});
+      append('turn/end', {turn: 4, reason: {kind: 'completed'}});
+      {
+        await observe(h.store, box, h.client, h.manager, runId);
+        assert.deepEqual(box.pending(), []);
+        const waiting = await h.manager.wait(runId, 500);
+        assert.equal(waiting.state, 'running');
+        assert.deepEqual((waiting.tracking as {pending_settlements: string[]}).pending_settlements, [sibling.id]);
+      }
+      append('turn/start', {turn: 5});
+      append('user/message', sibling);
+      append('tool/call', {name: 'send_message', callId: 'failed', arguments: '{"agent":"worker1"}'});
+      append('tool/result', {message: {toolCallId: 'failed', isError: true}});
+      const report = 'Final acceptance report from turn 5';
       append('assistant/message', {text: report});
       append('workspace/changes', {});
-      append('turn/end', {turn: 4, reason: {kind: 'completed'}});
-      if (!legacy) await observe(h.store, box, h.client, h.manager, runId);
+      append('turn/end',{turn:5,reason:{kind:'completed'}});
+      await observe(h.store,box,h.client,h.manager,runId);
+      assert.deepEqual(box.pending(),[]);
+      append('turn/start',{turn:6});
+      proof(h.store,runId,report,append);
+      append('turn/end', {turn: 6, reason: {kind: 'completed'}});
+      await observe(h.store, box, h.client, h.manager, runId);
       replay = new AttachTaskManager(loadConfig(h.configPath), h.client, h.store2);
       const status = await replay.status(sessionId, runId);
       assert.equal(status.run_id, runId);
@@ -878,5 +863,430 @@ for (const legacy of [false, true]) {
       assert.equal(delivered.length, 1);
       assert.ok(delivered[0].startsWith('[DSH-EVENT ' + runId + ':end]'));
     } finally { replay?.closeResources(); box.close(); await h.close(); }
+  });
+}
+
+// Admission is intentionally independent from the session id claimed by a tool.
+test('main history only: spoof, timeout, wrong receipt, identical retries, re-read',async()=>{
+  const h=await makeHarness();
+  const box=new WakeStore(h.attachDb);
+  const replay=new AttachTaskManager(h.manager.config,h.client,h.store2);
+  try{
+    h.fixture.rootReport=undefined;
+    h.fixture.scriptTurn({question:true});
+    const task=await h.manager.start(h.workspace,'explicit','default',undefined,undefined,'44444444-4444-7444-8444-444444444444');
+    const sid=String(task.session_id),run_id=String(task.run_id);
+    await awaitQuestion(h.fixture,sid);
+    const parent=h.fixture.lifecycleSession(sid)!;
+    const append=(type:string,data:unknown)=>parent.events.push({seq:++parent.cursor,type,data});
+    parent.pendingInput=[];
+    parent.running=false;
+    const args={kind:'final' as const,report_id:'R',run_id,summary:'checked'};
+    const child=stage(h.store,args);
+    const call=(callId:string)=>append('tool/call',{callId,arguments:JSON.stringify(args),name:'mcp__dsh__report'});
+    const result=(toolCallId:string,receipt:string,isError=false)=>append('tool/result',{message:{
+      toolCallId,isError,content:[{type:'text',text:JSON.stringify({receipt,status:'pending_verification'})}]
+    }});
+    const end=()=>append('turn/end',{reason:{kind:'completed'}});
+    const open=async()=>{
+      assert.equal((await h.manager.status(sid)).state,'running');
+      assert.equal(h.store.getRun(run_id)?.end_cursor,undefined);
+      assert.equal(box.pending().filter(x=>x.event_id.endsWith(':end')).length,0);
+      assert.deepEqual(box.active(),[run_id]);
+    };
+    append('assistant/message',{text:'all done, waiting for phase B'});
+    end();
+    await open();
+    append('turn/start',{});
+    call('timeout');
+    result('timeout',child.receipt,true);
+    end();
+    await open();
+    append('turn/start',{});
+    call('root');
+    result('other',child.receipt);
+    end();
+    await open();
+    append('turn/start',{});
+    call('retry');
+    result('retry',stage(h.store,args).receipt);
+    call('retry2');
+    result('retry2',stage(h.store,args).receipt);
+    assert.equal((await h.manager.status(sid)).report_state,'verified');
+    await open();
+    end();
+    const accepted=parent.cursor;
+    append('turn/start',{});
+    end();
+    const snapshot=await replay.status(sid);
+    assert.equal(snapshot.end_cursor,accepted);
+    assert.equal(snapshot.result,'checked');
+    assert.equal((await h.manager.status(sid)).end_cursor,accepted);
+    assert.equal(box.pending().length,1);
+    assert.deepEqual(box.active(),[]);
+    assert.equal(h.store.db.prepare('select count(*) as n from verified').get()?.n,1);
+  }finally{box.close();await h.close()}
+});
+
+test('idle self-check: double observation, new input race, bounded review and one notice',async()=>{
+  const h=await makeHarness();
+  const box=new WakeStore(h.attachDb);
+  const replay=new AttachTaskManager(h.manager.config,h.client,h.store2);
+  try{
+    h.fixture.rootReport=undefined;
+    h.fixture.scriptTurn({question:true});
+    const task=await h.manager.start(h.workspace,'review','default',undefined,undefined,'44444444-4444-7444-8444-444444444444');
+    const sid=String(task.session_id),id=String(task.run_id);
+    await awaitQuestion(h.fixture,sid);
+    const parent=h.fixture.lifecycleSession(sid)!;
+    const append=(type:string,data:unknown)=>parent.events.push({seq:++parent.cursor,type,data});
+    parent.pendingInput=[];
+    parent.running=false;
+    append('turn/end',{reason:{kind:'completed'}});
+    const prompts:string[]=[];
+    h.client.prompt=async p=>{prompts.push(p.requestId);return {accepted:true}};
+    await h.manager.status(sid);
+    await Promise.all([h.manager.checkIdle(id),replay.status(sid).then(()=>replay.checkIdle(id))]);
+    assert.equal(prompts.length,1);
+    append('turn/start',{});
+    append('user/message',{source:{kind:'user',rpcId:prompts[0]}});
+    append('turn/end',{reason:{kind:'completed'}});
+    await h.manager.status(sid);
+    await h.manager.checkIdle(id);
+    await replay.status(sid);
+    assert.equal(prompts.length,1);
+    assert.deepEqual(box.pending().map(e=>e.kind),['review_unresolved']);
+    assert.equal(h.store.getRun(id)?.state,'running');
+    append('user/message',{source:{kind:'user',rpcId:'foreign'}});
+    const unassigned=await h.manager.status(sid);
+    assert.equal(unassigned.unassigned,parent.cursor);
+    await h.manager.checkIdle(id);
+    assert.equal(prompts.length,1);
+    await assert.rejects(h.manager.continueRun(id,'claim','go','wrong'));
+    const thread=h.store.originFor(id)!;
+    await h.manager.continueRun(id,'claim','go',thread);
+    await h.manager.continueRun(id,'claim','go',thread);
+    assert.equal(prompts.length,2);
+    append('user/message',{source:{kind:'user',rpcId:'claim'}});
+    assert.equal((await h.manager.status(sid)).unassigned,undefined);
+    assert.equal(h.store.loadRuns().length,1);
+  }finally{box.close();await h.close()}
+});
+
+test('callback, schedule, handoff and final stay on original run',async()=>{
+  const h=await makeHarness();
+  const box=new WakeStore(h.attachDb);
+  const replay=new AttachTaskManager(h.manager.config,h.client,h.store2);
+  try{
+    h.fixture.rootReport=undefined;
+    h.fixture.scriptTurn({question:true});
+    const thread='44444444-4444-7444-8444-444444444444';
+    const task=await h.manager.start(h.workspace,'wait','default',undefined,undefined,thread);
+    const sid=String(task.session_id),run_id=String(task.run_id);
+    await awaitQuestion(h.fixture,sid);
+    const parent=h.fixture.lifecycleSession(sid)!;
+    parent.pendingInput=[];
+    parent.running=false;
+    const append=(type:string,data:unknown)=>parent.events.push({seq:++parent.cursor,type,data});
+    const submit=(args:Parameters<typeof stage>[1])=>{
+      const proof=stage(h.store,args);
+      append('tool/call',{callId:proof.receipt,name:'kind' in args?'mcp__dsh__report':'mcp__dsh__register_wait',arguments:args});
+      append('tool/result',{message:{isError:false,toolCallId:proof.receipt,content:[{type:'text',text:JSON.stringify(proof)}]}});
+      append('turn/end',{reason:{kind:'completed'}});
+    };
+    submit({run_id,report_id:'w1',source:'callback',external_id:'job1',condition:'worker exit'});
+    const calls:string[]=[];
+    h.client.prompt=async p=>{calls.push(p.requestId);return {accepted:true}};
+    await h.manager.status(sid);
+    await h.manager.checkIdle(run_id);
+    assert.deepEqual(calls,[]);
+    await h.manager.continueRun(run_id,'rpc1','finished',thread,'job1');
+    await h.manager.continueRun(run_id,'rpc1','finished',thread,'job1');
+    await assert.rejects(h.manager.continueRun(run_id,'rpc2','finished',thread,'job1'));
+    assert.deepEqual(calls,['rpc1']);
+    append('turn/start',{});
+    append('user/message',{source:{kind:'user',rpcId:'rpc1'}});
+    submit({run_id,report_id:'w2',source:'schedule',external_id:'job2',condition:'timer'});
+    append('turn/start',{});
+    append('user/message',{source:{kind:'schedule'},content:[{text:'reminders_json: [{"schedule_id":"job2"}]'}]});
+    submit({run_id,kind:'handoff',report_id:'help',summary:'decision'});
+    assert.equal((await h.manager.status(sid)).report_state,'handoff');
+    assert.equal((await replay.status(sid)).report_state,'handoff');
+    assert.deepEqual(box.pending().map(d=>d.kind),['handoff']);
+    await h.manager.continueRun(run_id,'answer','approved',thread);
+    append('turn/start',{});
+    append('user/message',{source:{kind:'user',rpcId:'answer'}});
+    submit({run_id,kind:'final',summary:'done',report_id:'finished'});
+    assert.equal((await replay.status(sid)).state,'completed');
+    assert.deepEqual(box.pending().map(d=>d.kind),['handoff','completed']);
+  }finally{box.close();await h.close()}
+});
+
+test('147, 238, 263 cannot create end, even with lost reactivation and an empty catalog', async()=>{
+  const h=await makeHarness();
+  const box=new WakeStore(h.attachDb);
+  try {
+    h.fixture.rootReport=undefined;
+    h.fixture.scriptTurn({question:true});
+    const start=await h.manager.start(h.workspace,'missing reactivation','default',undefined,undefined,'44444444-4444-7444-8444-444444444444');
+    const id=String(start.run_id),sid=String(start.session_id);
+    await awaitQuestion(h.fixture,sid);
+    const parent=h.fixture.lifecycleSession(sid)!;
+    parent.pendingInput=[];
+    parent.running=false;
+    const emit=(type:string,data:unknown)=>parent.events.push({type,seq:++parent.cursor,data});
+    for (const seq of [147,238,263]){
+      emit('turn/start',{});
+      while(parent.cursor<seq-2)emit('step/end',{});
+      emit('assistant/message',{text:'Everything is done.'});
+      emit('turn/end',{reason:{kind:'completed'}});
+      for(const db of [h.store,h.store2]){
+        const reader=new AttachTaskManager(h.manager.config,h.client,db,true);
+        try {
+          const status=await reader.status(sid,id);
+          assert.equal(status.observed_cursor,seq);
+          assert.equal(status.state,'running');
+          assert.equal(status.report_state,'unreported');
+          assert.equal(status.end_cursor,undefined);
+          assert.deepEqual(box.pending(),[]);
+          assert.deepEqual(box.active(),[id]);
+        } finally {reader.closeResources()}
+      }
+    }
+    assert.throws(()=>box.observe({...h.store.getRun(id)!,state:'completed',end_cursor:parent.cursor}),/terminal/);
+    emit('turn/start',{});
+    proof(h.store,id,'real handback',emit);
+    emit('turn/end',{reason:{kind:'completed'}});
+    const saved=await h.manager.status(sid);
+    assert.equal(saved.end_cursor,parent.cursor);
+    assert.equal(saved.result,'real handback');
+    const original=box.pending()[0];
+    let sends=0;
+    const target={
+      read:async(thread:string)=>({id:thread,status:{type:'idle'},turns:[]}),
+      queued:async()=>undefined,
+      queue:async()=>{sends++;throw Error('lost reply')},
+      startQueued:async()=>{throw Error('no item')},
+    };
+    await assert.rejects(deliver(box,target,original),/queue_unconfirmed/);
+    const reopened=new WakeStore(h.attachDb);
+    try{
+      const lost=reopened.pending()[0];
+      await deliver(reopened,target,lost,Date.now()+125000);
+      assert.equal(sends,1);
+      assert.equal(lost.phase,'delivery_unknown');
+      assert.equal(lost.client_id,original.client_id);
+      const item={type:'userMessage',clientId:original.client_id,content:[{type:'text',text:notice(original)}]};
+      await deliver(reopened,{...target,read:async thread=>({id:thread,status:{type:'idle'},turns:[
+        {id:'codex',status:'completed',items:[item]}]})},lost);
+      assert.deepEqual(reopened.pending(),[]);
+      assert.equal(sends,1);
+    }finally{reopened.close()}
+  }finally{box.close();await h.close()}
+});
+
+test('closed schema, missing report services and history gaps fail closed',async()=>{
+  const h=await makeHarness();
+  try{
+    const db=h.store.db;
+    db.exec("delete from services");
+    await assert.rejects(h.manager.start(h.workspace,'missing reports'),/report server/);
+    assert.equal(h.fixture.lifecycleSessions.size,0);
+    bind(h.store,h.fixture);
+    h.fixture.rootReport=undefined;
+    h.fixture.scriptTurn({question:true});
+    const a=await h.manager.start(h.workspace,'gap');
+    const sid=String(a.session_id),id=String(a.run_id);
+    await awaitQuestion(h.fixture,sid);
+    const p=h.fixture.lifecycleSession(sid)!;
+    p.running=false;p.pendingInput=[];
+    const append=(type:string,data:unknown)=>p.events.push({type,data,seq:++p.cursor});
+    proof(h.store,id,'verified',append);
+    append('turn/end',{reason:{kind:'completed'}});
+    const missing=p.events.splice(-3,1)[0];
+    await assert.rejects(h.manager.status(sid),/history_gap/);
+    assert.equal(h.store.getRun(id)?.end_cursor,undefined);
+    assert.equal(db.prepare('SELECT count(*) n FROM verified').get()?.n,0);
+    p.events.splice(-2,0,missing);
+    assert.equal((await h.manager.status(sid)).state,'completed');
+  }finally{await h.close()}
+});
+
+test('report accepted but the same turn fails, error wins and one end survives restart',async()=>{
+  const h=await makeHarness();
+  const box=new WakeStore(h.attachDb);
+  try{
+    h.fixture.rootReport=undefined;
+    h.fixture.scriptTurn({question:true});
+    const start=await h.manager.start(h.workspace,'failed boundary','default',undefined,undefined,'44444444-4444-7444-8444-444444444444');
+    const sid=String(start.session_id),id=String(start.run_id);
+    await awaitQuestion(h.fixture,sid);
+    const p=h.fixture.lifecycleSession(sid)!;
+    p.running=false;p.pendingInput=[];
+    const append=(type:string,data:unknown)=>p.events.push({type,data,seq:++p.cursor});
+    proof(h.store,id,'premature',append);
+    append('turn/end',{reason:{kind:'error'}});
+    assert.equal((await h.manager.status(sid)).state,'failed');
+    assert.deepEqual(box.pending().map(d=>d.kind),['failed']);
+    assert.equal((await h.manager.wait(id,10)).state,'failed');
+    const d=box.pending()[0];
+    assert.ok(box.move(d,'sending'));
+    await deliver(box,{read:async thread=>({id:thread,status:{type:'idle'},turns:[]}),
+      queued:async()=>undefined,queue:async()=>assert.fail('resubmit'),startQueued:async()=>assert.fail('unexpected start')},box.pending()[0],Date.now()+64000);
+    await assert.rejects(h.manager.resolveDelivery(d.event_id,'confirm','no such thread','not-the-sender'));
+    assert.equal(box.pending()[0].phase,'delivery_unknown');
+    await h.manager.resolveDelivery(d.event_id,'confirm','confirmed by operator',d.thread_id);
+    assert.equal(box.pending().length,0);
+    assert.equal(h.store.db.prepare('SELECT count(*) n FROM decisions').get()?.n,1);
+  }finally{box.close();await h.close()}
+});
+
+test('new protocol refuses legacy and forged state and pairs both stores on v2', () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-mcp-oldstate-')));
+  try {
+    const state = join(root, 'state');
+    mkdirSync(state, { recursive: true });
+    // spawn-era store in the same directory: refuse instead of mixing ledgers
+    writeFileSync(join(state, 'tasks.sqlite'), 'legacy spawn-store bytes', 'utf8');
+    assert.throws(() => new AttachStore(join(state, 'attach.sqlite')), /dedicated state_dir without old tasks/);
+    const unversioned = new DatabaseSync(join(root, 'unversioned.sqlite'));
+    unversioned.exec('CREATE TABLE leftover(x TEXT)');
+    unversioned.close();
+    assert.throws(() => new AttachStore(join(root, 'unversioned.sqlite')), /Refusing unversioned state/);
+    const forged = new DatabaseSync(join(root, 'forged.sqlite'));
+    forged.exec('PRAGMA user_version=2; CREATE TABLE unrelated(x TEXT)');
+    forged.close();
+    assert.throws(() => new AttachStore(join(root, 'forged.sqlite')), /Unrecognized v2 state/);
+    const gate = new DatabaseSync(join(root, 'wake.sqlite'));
+    gate.exec('PRAGMA user_version=1');
+    gate.close();
+    assert.throws(() => new WakeStore(join(root, 'wake.sqlite')), /Explicit schema required/);
+    const store = new AttachStore(join(root, 'fresh', 'attach.sqlite'));
+    const box = new WakeStore(join(root, 'fresh', 'attach.sqlite'));
+    box.close();
+    store.close();
+  } finally { rmRf(root); }
+});
+
+test('wake outbox ignores runs without a Codex origin thread', () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-mcp-unbound-')));
+  try {
+    const db = join(root, 'attach.sqlite');
+    const store = new AttachStore(db);
+    store.insertSession({ session_id: 'sess-u', workspace: root, profile_name: 'default', permission_mode: 'workspace-write', created_at: 'now' });
+    const base = { run_id: 'run-u', session_id: 'sess-u', state: 'running' as const, start_cursor: 1, started_at: 'now', updated_at: 'now' };
+    store.recordRun({ ...base, run_id: 'run-f' });
+    const box = new WakeStore(db);
+    box.observe({ ...base, run_id: 'run-f', state: 'awaiting_user' as const }, 5);
+    store.updateRun({ ...base, run_id: 'run-f', state: 'failed' as const, finish_reason: 'error', end_cursor: 9 });
+    box.observe({ ...base, run_id: 'run-f', state: 'failed' as const, finish_reason: 'error', end_cursor: 9 });
+    store.recordRun({ ...base, run_id: 'run-c' }); // one open run per session
+    store.updateRun({ ...base, run_id: 'run-c', state: 'cancelled' as const, finish_reason: 'aborted', end_cursor: 9 });
+    box.observe({ ...base, run_id: 'run-c', state: 'cancelled' as const, finish_reason: 'aborted', end_cursor: 9 });
+    assert.deepEqual(box.pending(), []);
+    box.close();
+    store.close();
+  } finally { rmRf(root); }
+});
+
+test('same request after a lost submission resumes the initial turn exactly once', async () => {
+  const h = await makeHarness();
+  try {
+    h.fixture.scriptTurn({});
+    const prompt = h.client.prompt.bind(h.client);
+    h.client.prompt = async () => { throw new Error('connection lost'); };
+    await assert.rejects(h.manager.start(h.workspace, 'interrupted submission', 'default', 'req-lost'), /connection lost/);
+    assert.equal(h.store.db.prepare("SELECT phase FROM prompts WHERE request='req-lost'").get()?.phase, 'sending');
+    assert.equal(h.fixture.apiCalls.filter(item => item.endpoint === 'session/prompt').length, 0);
+    h.client.prompt = prompt;
+    // the offline gap outlives the 15 s re-claim window stamped by the first attempt
+    h.store.db.prepare("UPDATE prompts SET stamp=? WHERE request='req-lost'").run(Date.now() - 20000);
+    const replay = await h.manager.start(h.workspace, 'interrupted submission', 'default', 'req-lost');
+    assert.equal(h.store.db.prepare("SELECT phase FROM prompts WHERE request='req-lost'").get()?.phase, 'queued');
+    const replay2 = await h.manager.start(h.workspace, 'interrupted submission', 'default', 'req-lost');
+    assert.equal(replay2.run_id, replay.run_id);
+    const prompts = h.fixture.apiCalls.filter(item => item.endpoint === 'session/prompt');
+    assert.equal(prompts.length, 1);
+    assert.equal((prompts[0].args as { request: { requestId: string } }).request.requestId, 'req-lost');
+  } finally { await h.close(); }
+});
+
+test('schedule callbacks bind by reminder id and a foreign reminder stays unassigned', async () => {
+  const h = await makeHarness();
+  try {
+    h.fixture.rootReport = undefined;
+    h.fixture.scriptTurn({ question: true });
+    const task = await h.manager.start(h.workspace, 'timer', 'default', undefined, undefined, '66666666-6666-7666-8666-666666666666');
+    const sid = String(task.session_id), id = String(task.run_id);
+    await awaitQuestion(h.fixture, sid);
+    const parent = h.fixture.lifecycleSession(sid)!;
+    parent.pendingInput = [];
+    parent.running = false;
+    const append = (type: string, data: unknown) => parent.events.push({ seq: ++parent.cursor, type, data });
+    const wait = { run_id: id, report_id: 'w9', source: 'schedule' as const, external_id: 'job9', condition: 'tick' };
+    const receipt = stage(h.store, wait);
+    append('tool/call', { callId: receipt.receipt, name: 'mcp__dsh__register_wait', arguments: wait });
+    append('tool/result', { message: { isError: false, toolCallId: receipt.receipt, content: [{ type: 'text', text: JSON.stringify(receipt) }] } });
+    append('turn/end', { reason: { kind: 'completed' } });
+    append('user/message', { source: { kind: 'schedule' }, content: [{ type: 'text', text: 'reminders_json: [{"schedule_id":"other"}]' }] });
+    assert.equal((await h.manager.status(sid)).unassigned, parent.cursor);
+    append('user/message', { source: { kind: 'schedule' }, content: [{ type: 'text', text: 'reminders_json: [{"schedule_id":"job9"}]' }] });
+    assert.equal((await h.manager.status(sid)).unassigned, undefined);
+  } finally { await h.close(); }
+});
+
+for (const mode of ['ack','history','lost','blank'] as const) {
+  test('active cancellation delivery: '+mode, async () => {
+    const h = await makeHarness();
+    const box = new WakeStore(h.attachDb);
+    try {
+      const thread = '44444444-4444-7444-8444-444444444444';
+      h.fixture.scriptTurn({question:true});
+      const run = await h.manager.start(h.workspace,'cancel probe','default',undefined,undefined,thread);
+      const sid = String(run.session_id), rid = String(run.run_id);
+      await awaitQuestion(h.fixture,sid);
+      const reply = await h.manager.cancel(sid,rid,thread);
+      assert.equal(reply.state,'cancelled');
+      assert.equal(typeof reply.cancel_receipt,'string');
+      const token = String(reply.cancel_receipt);
+      assert.equal((await h.manager.cancel(sid,rid,thread)).cancel_receipt,token);
+      await assert.rejects(h.manager.cancel(sid,undefined,thread,token));
+      await assert.rejects(h.manager.cancel(sid,rid,'different',token));
+      await assert.rejects(h.manager.cancel(sid,rid,thread,'wrong'));
+      if(mode==='ack')await h.manager.cancel(sid,rid,thread,token);
+      box.observe(h.store.getRun(rid)!);
+      const event = box.pending()[0];
+      let writes = 0;
+      let missing = mode==='blank';
+      const target = {
+        read: async (id:string) => {
+          if(missing)throw Error('desktop_rpc:thread/read:-32600');
+          return {id,status:{type:'idle'},turns:[{id:'turn',status:'completed',items:[
+            {type:'mcpToolCall',tool:'dsh_cancel',status:'completed',result:{content:[{type:'text',text:JSON.stringify({
+              ...reply,cancel_receipt:mode==='history'?token:'unrelated'
+            })}]}}
+          ]}]};
+        },
+        queued:async()=>undefined,
+        queue:async()=>{writes++;return 'queued'},
+        startQueued:async()=>{throw Error('unexpected')},
+      };
+      if(event)await deliver(box,target,event);
+      assert.equal(writes,0);
+      const later = Date.now()+60000;
+      if(mode==='blank'){
+        await deliver(box,target,event,later);
+        assert.equal(h.store.db.prepare('SELECT phase FROM wake_outbox WHERE run_id=?').get(rid)?.phase,'thread_unavailable');
+        assert.equal(box.pending().length,0);
+        h.store.db.prepare('UPDATE wake_outbox SET updated_at=0 WHERE run_id=?').run(rid);
+        missing=false;
+      }
+      const retry=box.pending()[0];
+      if(retry)await Promise.all([deliver(box,target,retry,later),deliver(box,target,retry,later)]);
+      const suppressed=mode==='ack'||mode==='history';
+      assert.equal(writes,suppressed?0:1);
+      assert.equal(h.store.db.prepare('SELECT phase FROM wake_outbox WHERE run_id=?').get(rid)?.phase,suppressed?'acknowledged':'accepted');
+      if(mode==='ack')assert.equal((await h.manager.cancel(sid,rid,thread,token)).cancel_acknowledged,true);
+    } finally {box.close();await h.close()}
   });
 }

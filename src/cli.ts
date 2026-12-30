@@ -1,3 +1,4 @@
+import { reportServer, heartbeat } from './reports.js';
 /**
  * CLI entry (plan §5.7). Top-level static imports cover the attach chain
  * only; every spawn-only branch (doctor, smoke, the spawn serve bridge and
@@ -27,10 +28,25 @@ const { positionals, values } = parseArgs({ allowPositionals: true, options: {
 
 async function main() {
   const [command] = positionals;
+  if(command==='reports'){
+    if(!values.config)throw Error('reports --config PATH');
+    const cfg=loadConfig(values.config);
+    if(cfg.mode!=='attach')throw Error('attach required');
+    const store=new AttachStore(resolve(cfg.state_dir,'attach.sqlite'));
+    const server=reportServer(store);
+    await server.connect(new StdioServerTransport());
+    const pulse=()=>{if(server.server.getClientVersion())heartbeat(store.db,'reports')};
+    server.server.oninitialized=pulse;
+    pulse();
+    const timer=setInterval(pulse,5000);
+    timer.unref();
+    server.server.onclose=()=>{clearInterval(timer);store.close()};
+    return;
+  }
   if (command === 'watch') {
-    if (!values.config || !positionals[1]) throw new Error('Usage: watch CODEX_EXE --config PATH [--once]');
+    if (!values.config || positionals.length!==1) throw new Error('Usage: watch --config PATH [--once]');
     const { watch } = await import('./watch.js');
-    await watch(values.config, positionals[1], values.once);
+    await watch(values.config, values.once);
     return;
   }
   if (command === 'serve') {
