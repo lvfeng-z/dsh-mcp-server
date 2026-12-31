@@ -45,6 +45,12 @@ function Launch([string]$exe, [string]$params, [string]$tag) {
     Note "$tag pid=$($p.Id)"
     return $p
 }
+# CIM exposes whole microseconds; DateTime has ten 100 ns ticks per microsecond.
+function Same-CreationTime([datetime]$start, [datetime]$created) {
+    $a = $start.ToUniversalTime().Ticks
+    $bTicks = $created.ToUniversalTime().Ticks
+    return ($a - ($a % 10)) -eq ($bTicks - ($bTicks % 10))
+}
 function Find-Server {
     # A failed enumeration must never be interpreted as an available port.
     $listeners = @(Get-NetTCPConnection -State Listen | Where-Object LocalPort -eq $port)
@@ -55,7 +61,7 @@ function Find-Server {
     $ownerId = $listeners[0].OwningProcess
     $proc = Get-Process -Id $ownerId
     $info = Get-CimInstance Win32_Process -Filter "ProcessId=$ownerId"
-    if (!$info -or $proc.StartTime -ne $info.CreationDate -or $proc.SessionId -ne $sessionId) {
+    if (!$info -or !(Same-CreationTime $proc.StartTime $info.CreationDate) -or $proc.SessionId -ne $sessionId) {
         throw "Unstable listener or session mismatch: $ownerId"
     }
     if ((Invoke-CimMethod -InputObject $info -MethodName GetOwnerSid).Sid -ne $sid) {
