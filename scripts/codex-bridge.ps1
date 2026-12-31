@@ -45,45 +45,105 @@ function Launch([string]$exe, [string]$params, [string]$tag) {
     Note "$tag pid=$($p.Id)"
     return $p
 }
-function Listening {
-    return Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue
+function Find-Server {
+    # A failed enumeration must never be interpreted as an available port.
+    $listeners = @(Get-NetTCPConnection -State Listen | Where-Object LocalPort -eq $port)
+    if (!$listeners.Count) { return $null }
+    if ($listeners.Count -ne 1 -or $listeners[0].LocalAddress -ne '127.0.0.1') {
+        throw 'Unexpected listener address or count'
+    }
+    $ownerId = $listeners[0].OwningProcess
+    $proc = Get-Process -Id $ownerId
+    $info = Get-CimInstance Win32_Process -Filter "ProcessId=$ownerId"
+    if (!$info -or $proc.StartTime -ne $info.CreationDate -or $proc.SessionId -ne $sessionId) {
+        throw "Unstable listener or session mismatch: $ownerId"
+    }
+    if ((Invoke-CimMethod -InputObject $info -MethodName GetOwnerSid).Sid -ne $sid) {
+        throw "Listener belongs to another user: $ownerId"
+    }
+    $cli = Resolve-CLI
+    if ($proc.Path -ne $cli -or $info.ExecutablePath -ne $cli) {
+        throw "Not the installed Codex CLI: $ownerId"
+    }
+    $pattern = '^(?:"' + [regex]::Escape($cli) + '"|' + [regex]::Escape($cli) +
+        ')\s+app-server\s+--listen\s+"?' + [regex]::Escape($addr) + '"?\s*$'
+    if ($info.CommandLine -notmatch $pattern -or !(Alive $proc)) {
+        throw "Unexpected Codex arguments or stale PID: $ownerId"
+    }
+    return $proc
 }
-if ($CheckOnly) { Resolve-CLI; $node; $entry; $addr; return }
+function Publish([string]$phase, $server, $watcher) {
+    $status = @{supervisor=$PID; phase=$phase; started=(Get-Date -Format o)}
+    if ($server) {
+        $status.server = $server.Id
+        $status.serverStarted = $server.StartTime.ToString('o')
+        $status.source = if ($server.Id -eq $launchedId) { 'started' } else { 'reused' }
+    }
+    if ($watcher) { $status.watcher = $watcher.Id }
+    $status | ConvertTo-Json -Compress | Set-Content -LiteralPath $state -Encoding UTF8
+}
+function Stop-Watch {
+    if (Alive $watcher) { $watcher.Kill(); $watcher.WaitForExit() }
+}
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$sessionId = (Get-Process -Id $PID).SessionId
+$launchedId = $null
+if ($CheckOnly) {
+    Resolve-CLI; $node; $entry; $addr
+    $existing = Find-Server
+    if ($existing) { "Verified listener PID $($existing.Id)" }
+    return
+}
 [void][IO.Directory]::CreateDirectory($dir)
-$server = $null
+$mutex = New-Object Threading.Mutex($false, "Local\DSH-Codex-Watch-$sid-$port")
+try { $held = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $held = $true }
+if (!$held) { $mutex.Dispose(); throw 'Supervisor already running' }
 $watcher = $null
-# The service owns its listener, not the desktop's per-turn process environment.
+$lastError = $null
 Remove-Item Env:CODEX_APP_SERVER_WS_URL -ErrorAction SilentlyContinue
 try {
-  while (!(Test-Path -LiteralPath $pause)) {
-    try {
-      if (!(Alive $server)) {
-        if (Alive $watcher) { $watcher.Kill(); $watcher.WaitForExit() }
-        if (Listening) { throw 'Port occupied; refusing to attach' }
-        $cli = Resolve-CLI
-        $server = Launch $cli "app-server --listen $addr" 'server'
-        $ready = $false
-        for ($i=0; $i -lt 25; $i++) {
-            Start-Sleep -Milliseconds 400
-            if (!(Alive $server)) { break }
-            $listeners = @(Listening)
-            if ($listeners.Count -eq 1 -and $listeners[0].OwningProcess -eq $server.Id -and $listeners[0].LocalAddress -eq '127.0.0.1') {
-                $ready = $true
-                break
+    while (!(Test-Path -LiteralPath $pause)) {
+        try {
+            $server = Find-Server
+            if (!$server) {
+                Stop-Watch
+                Publish 'waiting' $null $null
+                $cli = Resolve-CLI
+                $child = Launch $cli "app-server --listen $addr" 'server'
+                $launchedId = $child.Id
+                for ($i=0; $i -lt 25; $i++) {
+                    Start-Sleep -Milliseconds 400
+                    if (Test-Path -LiteralPath $pause) { break }
+                    $server = Find-Server
+                    if ($server -or !(Alive $child)) { break }
+                }
+                if (!$server) { throw 'No verified listener after launch' }
+            }
+            if (!(Alive $watcher)) {
+                $watcher = Launch $node ('"'+$entry+'" watch --config "'+$config+'"') 'watch'
+                Publish 'running' $server $watcher
+                Note "verified server=$($server.Id) watch=$($watcher.Id)"
+            }
+            $lastError = $null
+        } catch {
+            $reason = $_.Exception.Message
+            Stop-Watch
+            if ($reason -ne $lastError) {
+                Publish 'waiting' $null $null
+                Note "waiting: $reason"
+                $lastError = $reason
             }
         }
-        if (!$ready) { if (Alive $server) {$server.Kill()}; throw 'Server not ready' }
-      }
-      if (!(Alive $watcher)) {
-        if (!(Alive $server)) { throw 'No server' }
-        $watcher = Launch $node ('"'+$entry+'" watch --config "'+$config+'"') 'watch'
-        @{supervisor=$PID; server=$server.Id; watcher=$watcher.Id; started=(Get-Date -Format o)} | ConvertTo-Json -Compress | Set-Content -LiteralPath $state -Encoding UTF8
-      }
-    } catch { Note ('retry: ' + $_.Exception.GetType().Name) }
-    Start-Sleep -Seconds 5
-  }
+        Start-Sleep -Seconds 5
+    }
 } finally {
-    if (Alive $watcher) { $watcher.Kill() }
-    if (Alive $server) { $server.Kill() }
-    Note 'stopped'
+    # Desktop clients can share the server even when we launched it.
+    try {
+        Stop-Watch
+        Publish 'stopped' $null $null
+        Note 'stopped watch; retained App Server'
+    } finally {
+        $mutex.ReleaseMutex()
+        $mutex.Dispose()
+    }
 }

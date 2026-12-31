@@ -4,7 +4,7 @@
 
 ## 接入 MCP
 
-准备 Node.js ≥ 26.13.1、可用的 DSH Web 和安装了 OpenAI.Codex 的 Windows 用户。先独立启动 Web，例如 `dsh --profile web --host 127.0.0.1 --port 3080 --no-open`。登录任务只负责 Codex App Server 和监听器。
+准备 Node.js ≥ 26.13.1、可用的 DSH Web 和安装了 OpenAI.Codex 的 Windows 用户。先独立启动 Web，例如 `dsh --profile web --host 127.0.0.1 --port 3080 --no-open`。登录任务负责监听器，优先复用同用户、同会话的本机 Codex App Server。端口空闲才启动服务，暂停时只停止监听器。
 
 ```powershell
 npm ci
@@ -54,7 +54,7 @@ watch 需要 codex_wake_url。请使用支持 thread/queue/add、list、start �
 
 ## 登录自启与桌面连接
 
-完全退出桌面端，保留同一 PowerShell。确认端口空闲、目录中没有 pause 文件。脚本依赖仓库相对位置，移动仓库后更新任务和 MCP 路径。
+保留同一 PowerShell，确认目录中没有 pause 文件。已有监听时先用 -CheckOnly 核对归属；仅接受当前用户当前会话的 Store 包 CLI、准确的 app-server 启动参数及唯一的 IPv4 回环监听。脚本依赖仓库相对位置，移动仓库后更新任务和 MCP 路径。
 
 ```powershell
 $name = 'DSH-Codex-Bridge'
@@ -68,7 +68,7 @@ Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger -Princi
 Start-ScheduledTask -TaskName $name
 ```
 
-等待约十秒。检查 live.json 中的 server PID 与监听者一致，watcher PID 存活，地址仅绑定 127.0.0.1。端口冲突时脚本会等待，查看 service.log、server.err 和 watch.err。每个状态库只启动一个 watch。
+等待约十秒。live.json 中 phase=running 表示已启动监听器，source=reused 表示复用，started 表示本次脚本启动了服务。检查 live.json 中的 server PID 与监听者一致，watcher PID 存活，地址仅绑定 127.0.0.1。端口冲突时脚本会等待，查看 service.log、server.err 和 watch.err。每个状态库只启动一个 watch。
 
 ```powershell
 $url = (Get-Content $cfg -Raw -Encoding UTF8 | ConvertFrom-Json).codex_wake_url
@@ -92,7 +92,7 @@ Get-NetTCPConnection -LocalPort ([uri]$url).Port -State Established
 
 ## 停用与回滚
 
-完全退出桌面端。在上述 PowerShell 中执行以下命令，等 service.log 出现 stopped，并确认端口释放。pause 会停止脚本管理的两个子进程。
+在上述 PowerShell 中创建 pause，等待 live.json 的 phase 变为 stopped，再确认任务已退出。暂停或重启只结束 watch，App Server 保留给桌面端。需要重启监听器时移除 pause 后启动原任务。彻底关闭 App Server 需另行确认所有客户端都已退出。
 
 ```powershell
 New-Item -ItemType File -Path (Join-Path $bridge 'pause') -Force
